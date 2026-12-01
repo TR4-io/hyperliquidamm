@@ -23,39 +23,99 @@ fn save(path: &Path, value: &Value) -> Result<()> {
     f.sync_all()?;
     Ok(())
 }
-fn automatic_id(meta: &Value, end_ms: u64) -> Result<u64> {
-    let mut candidates = Vec::new();
-    for item in meta["outcomes"].as_array().ok_or("Missing outcomes")? {
-        let Some(description)=item["description"].as_str() else {continue};
-        let fields:std::collections::BTreeMap<_,_>=description.split('|').filter_map(|kv|kv.split_once(':')).collect();
-        if fields.get("class")!=Some(&"priceBinary") || fields.get("underlying")!=Some(&"BTC")
-            || fields.get("period")!=Some(&"1d") || item["sideSpecs"][0]["name"]!="Yes" {continue;}
-        let Some(expiry)=fields.get("expiry") else {continue;};
-        let date=NaiveDateTime::parse_from_str(expiry,"%Y%m%d-%H%M")?.and_utc();
-        let time=u64::try_from(date.timestamp_millis())?;
-        if time>end_ms {candidates.push((time,item["outcome"].as_u64().ok_or("Missing outcome ID")?));}
+const SPORTS_TEMPLATE: &str = "sportsContestWinner";
+
+fn official_template(templates: &Value) -> Result<&Value> {
+    let rows = templates.as_array().ok_or("Expected outcomeTemplates array")?;
+    let mut matches = rows.iter().filter(|r| r["id"] == SPORTS_TEMPLATE);
+    let spec = matches.next().ok_or("Missing sportsContestWinner template")?;
+    if matches.next().is_some() || spec["description"].as_str().is_none_or(|s| s.is_empty()) {
+        return Err("Missing or ambiguous sports resolution terms".into());
     }
-    candidates.sort_unstable();
-    candidates.first().map(|p|p.1).ok_or_else(||"No unexpired daily BTC binary covers the requested window".into())
-}
-fn selected(meta: &Value, id: u64) -> Result<&Value> {
-    let matches: Vec<_> = meta["outcomes"].as_array().ok_or("Missing outcomes")?.iter()
-        .filter(|o| o["outcome"].as_u64()==Some(id)).collect();
-    if matches.len()!=1 { return Err("Expected exactly one listed outcome with this ID".into()); }
-    let item=matches[0];
-    if item["sideSpecs"].as_array().map(Vec::len)!=Some(2) {
-        return Err("Outcome needs two identified sides".into());
-    }
-    Ok(item)
+    Ok(spec)
 }
 
-async fn stream(dir: &Path, coin: &str, seconds: u64) -> Result<Value> {
+fn utc_ms(raw: &str) -> Result<u64> {
+    let d = NaiveDateTime::parse_from_str(raw,"%Y%m%d-%H%M")?;
+    if d.format("%Y%m%d-%H%M").to_string() != raw {return Err("Noncanonical UTC sports timestamp".into());}
+    Ok(d.and_utc().timestamp_millis().try_into()?)
+}
+
+fn questions_children(meta: &Value) -> Result<std::collections::BTreeSet<u64>> {
+    let mut ids = std::collections::BTreeSet::new();
+    for q in meta["questions"].as_array().ok_or("Missing official question membership")? {
+        ids.insert(q["fallbackOutcome"].as_u64().ok_or("Invalid question fallback ID")?);
+        for id in q["namedOutcomes"].as_array().ok_or("Missing named outcome IDs")? {
+            ids.insert(id.as_u64().ok_or("Invalid question outcome ID")?);
+        }
+    }
+    Ok(ids)
+}
+
+fn sports_spec(item: &Value, template: &Value) -> Result<Value> {
+    let description = item["description"].as_str().ok_or("Missing sports description")?;
+    let mut f = std::collections::BTreeMap::new();
+    for pair in description.split('|') {
+        let (k,v) = pair.split_once(':').ok_or("Malformed sports description")?;
+        if k.is_empty() || v.trim().is_empty() || f.insert(k,v).is_some() {return Err("Ambiguous sports description".into());}
+    }
+    let get = |k| f.get(k).copied().ok_or("Missing sports metadata field");
+    if item["name"] != "template:sportsContestWinner" || item["quoteToken"] != "USDC" || item["venue"] != "out"
+        || get("competition")? != "NBA" || get("sport")? != "Basketball" || get("contestType")? != "Match"
+        || get("stage")? != "Regular Season" || !matches!(get("officialSource")?, "nba.com" | "www.nba.com")
+        || get("countedPlay")? != "the full game including overtime" {
+        return Err("Outside the verified NBA regular-season market class".into());
+    }
+    let teams = [get("participantA")?, get("participantB")?];
+    let names = [get("shortNameA")?, get("shortNameB")?];
+    if teams[0] == teams[1] || names[0] == names[1] {return Err("Indistinguishable participants".into());}
+    let sides = item["sideSpecs"].as_array().ok_or("Missing sports sides")?;
+    if sides.len() != 2 {return Err("Expected two sports sides".into());}
+    let mut which = [0usize; 2];
+    for (i,side) in sides.iter().enumerate() {
+        let raw = side["name"].as_str().ok_or("Missing sports side label")?;
+        let a = raw == "template:{shortNameA}" || raw == "template:{participantA}" || raw == names[0] || raw == teams[0];
+        let b = raw == "template:{shortNameB}" || raw == "template:{participantB}" || raw == names[1] || raw == teams[1];
+        which[i] = match (a,b) {(true,false) => 0, (false,true) => 1, _ => return Err("Unverified sports side mapping".into())};
+    }
+    if which[0] == which[1] {return Err("Duplicate mapped sports side".into());}
+    let start = utc_ms(get("scheduledStart")?)?;
+    let deadline = utc_ms(get("resolutionDeadline")?)?;
+    if deadline <= start {return Err("Resolution deadline must follow game start".into());}
+    Ok(json!({"templateId":SPORTS_TEMPLATE,"selectedTemplate":template,"competition":get("competition")?,
+        "sport":get("sport")?,"officialSource":get("officialSource")?,"countedPlay":get("countedPlay")?,
+        "participantA":teams[0],"participantB":teams[1],"shortNameA":names[0],"shortNameB":names[1],
+        "side0Participant":teams[which[0]],"side1Participant":teams[which[1]],"side0Label":names[which[0]],"side1Label":names[which[1]],
+        "quoteToken":"USDC","scheduledStartMs":start,"quoteCutoffMs":start,"resolutionDeadlineMs":deadline}))
+}
+
+// A numeric selector goes through the same sport, identity, collateral and pregame checks.
+fn select_sports<'a>(meta: &'a Value, template: &Value, pinned: Option<u64>, now: u64, seconds: u64) -> Result<(&'a Value, Value)> {
+    let children = questions_children(meta)?;
+    let min_start = now.checked_add(2_100_000_u64.max(seconds.checked_mul(1000).and_then(|v|v.checked_add(30_000)).ok_or("Duration overflow")?)).ok_or("Timestamp overflow")?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut eligible = Vec::new();
+    for item in meta["outcomes"].as_array().ok_or("Missing outcome list")? {
+        let id=item["outcome"].as_u64().ok_or("Invalid outcome ID")?;
+        if !seen.insert(id) {return Err("Duplicate outcome ID".into());}
+        if item["name"] != "template:sportsContestWinner" {continue;}
+        if pinned.is_some_and(|x|x!=id) || children.contains(&id) {continue;}
+        let Ok(spec) = sports_spec(item,template) else {continue;};
+        let time = spec["scheduledStartMs"].as_u64().ok_or("Invalid start")?;
+        if time > min_start {eligible.push((time,id,item,spec));}
+    }
+    eligible.sort_by_key(|v|(v.0,v.1));
+    eligible.into_iter().next().map(|(_,_,item,spec)|(item,spec)).ok_or_else(||"No eligible standalone NBA contract covers the full pregame window".into())
+}
+
+async fn stream(dir: &Path, coin: &str, seconds: u64, cutoff: u64) -> Result<Value> {
     let (mut socket,_)=timeout(Duration::from_secs(20),connect_async_with_config(WS,None,true)).await??;
     for channel in ["l2Book","trades"] {
         let command=json!({"method":"subscribe","subscription":{"type":channel,"coin":coin}});
         socket.send(Message::Text(command.to_string().into())).await?;
     }
     let start=now_ms()?;
+    if start+seconds*1000 >= cutoff {return Err("Handshake left insufficient pregame coverage".into());}
     let end=Instant::now()+Duration::from_secs(seconds);
     let mut file=BufWriter::new(File::create(dir.join("events.jsonl"))?);
     let mut books=0u64;
@@ -123,7 +183,7 @@ async fn stream(dir: &Path, coin: &str, seconds: u64) -> Result<Value> {
 
 fn main() -> Result<()> {
     let args:Vec<_>=std::env::args().collect();
-    if args.len()!=4 {return Err("Usage: capture OUTCOME_ID|btc-daily SECONDS NEW_DIRECTORY".into());}
+    if args.len()!=4 {return Err("Usage: capture nba-pregame|OUTCOME_ID SECONDS NEW_DIRECTORY".into());}
     let seconds:u64=args[2].parse()?;
     if !(1..=86400).contains(&seconds){return Err("Choose a positive capture duration of at most one day".into());}
     let dir=PathBuf::from(&args[3]);
@@ -134,15 +194,23 @@ fn main() -> Result<()> {
     let client=reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build()?;
     let metadata=client.post(INFO).json(&json!({"type":"outcomeMeta"})).send()?.error_for_status()?.bytes()?;
     fs::write(dir.join("outcomeMeta.json"),&metadata)?;
+    manifest["metadataReceivedMs"]=json!(now_ms()?);
     let meta=serde_json::from_slice(&metadata)?;
-    let id=if args[1]=="btc-daily"{automatic_id(&meta,now_ms()?+seconds*1000)?}else{args[1].parse()?};
+    let raw_templates=client.post(INFO).json(&json!({"type":"outcomeTemplates"})).send()?.error_for_status()?.bytes()?;
+    fs::write(dir.join("outcomeTemplates.json"),&raw_templates)?;
+    let templates:Value=serde_json::from_slice(&raw_templates)?;
+    let template=official_template(&templates)?;
+    let pinned=if args[1]=="nba-pregame"{None}else{Some(args[1].parse()?)};
+    let (contract,sports)=select_sports(&meta,template,pinned,now_ms()?,seconds)?;
+    let id=contract["outcome"].as_u64().ok_or("Invalid outcome ID")?;
+    let cutoff=sports["quoteCutoffMs"].as_u64().ok_or("Invalid sports cutoff")?;
     let coin=format!("#{}",id.checked_mul(10).ok_or("Invalid outcome ID")?);
     manifest["outcomeId"]=json!(id);
     manifest["instrument"]=json!(coin);
-    manifest["selectedOutcome"]=selected(&meta,id)?.clone();
-    manifest["metadataReceivedMs"]=json!(now_ms()?);
+    manifest["selectedOutcome"]=contract.clone();
+    manifest["sports"]=sports;
     save(&dir.join("manifest.json"),&manifest)?;
-    let result=tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(stream(&dir,&coin,seconds));
+    let result=tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(stream(&dir,&coin,seconds,cutoff));
     match result {
         Ok(value)=>{manifest["coverage"]=value;manifest["complete"]=json!(true);},
         Err(e)=>{manifest["failure"]=json!(e.to_string());save(&dir.join("manifest.json"),&manifest)?;return Err(e);}
@@ -151,4 +219,36 @@ fn main() -> Result<()> {
     fs::rename(dir.join("manifest.tmp"),dir.join("manifest.json"))?;
     println!("{}",manifest);
     Ok(())
+}
+
+#[cfg(test)]
+mod sports_tests {
+    use super::*;
+    fn item(id:u64)->Value {
+        // Actual outcome 54724 as published in the official Dec 1 outcomeMeta response.
+        json!({"outcome":id,"name":"template:sportsContestWinner",
+            "description":"competition:NBA|contestType:Match|countedPlay:the full game including overtime|officialSource:nba.com|participantA:Atlanta Hawks|participantB:Philadelphia 76ers|resolutionDeadline:20270305-0000|scheduledStart:20261205-0000|season:2026/27|shortNameA:ATL|shortNameB:PHI|sport:Basketball|stage:Regular Season",
+            "sideSpecs":[{"name":"template:{shortNameA}"},{"name":"template:{shortNameB}"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"})
+    }
+    fn rule()->Value{json!({"id":"sportsContestWinner","description":"Synthetic template terms for selector tests"})}
+    #[test] fn selects_earliest_then_id_and_preserves_orientation(){
+        let mut flipped=item(8);flipped["sideSpecs"].as_array_mut().unwrap().reverse();
+        let m=json!({"outcomes":[item(9),flipped],"questions":[]});
+        let (c,s)=select_sports(&m,&rule(),None,0,600).unwrap();
+        assert_eq!(c["outcome"],8);assert_eq!(s["side0Participant"],"Philadelphia 76ers");assert_eq!(s["side1Label"],"ATL");
+        assert_eq!(s["quoteCutoffMs"],utc_ms("20261205-0000").unwrap());
+        assert_ne!(s["quoteCutoffMs"],s["resolutionDeadlineMs"]);
+    }
+    #[test] fn rejects_fallback_generic_sides_wrong_collateral_and_insufficient_lead(){
+        let t=rule();
+        let mut wrong=item(1);wrong["quoteToken"]=json!("USDH");
+        let mut generic=item(2);generic["sideSpecs"]=json!([{"name":"Yes"},{"name":"No"}]);
+        let mut malformed=item(3);malformed["description"]=json!(format!("{}|scheduledStart:20261206-0000",malformed["description"].as_str().unwrap()));
+        let m=json!({"outcomes":[wrong,generic,malformed,item(4),item(5),item(6)],"questions":[{"namedOutcomes":[5],"fallbackOutcome":4}]});
+        for id in 1..=5 {assert!(select_sports(&m,&t,Some(id),0,60).is_err());}
+        let start=utc_ms("20261205-0000").unwrap();
+        assert!(select_sports(&m,&t,Some(6),start-2_100_000,60).is_err());
+        assert!(select_sports(&m,&t,None,start+1,60).is_err());
+        assert!(official_template(&json!([t.clone(),t])).is_err());
+    }
 }

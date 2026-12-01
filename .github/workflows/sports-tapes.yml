@@ -1,0 +1,44 @@
+name: Three NBA sports tapes
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['.github/workflows/sports-tapes.yml']
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build collector
+        working-directory: research/outcomes/rust
+        run: |
+          unzip -p ../data/btc-daily-54188-20261201.zip Cargo.lock > Cargo.lock
+          cargo build --locked --release --bin capture
+      - name: Record three predeclared pregame markets simultaneously
+        working-directory: research/outcomes/rust
+        run: |
+          mkdir -p "$RUNNER_TEMP/sports"
+          pids=()
+          for id in 52516 52569 52585; do
+            ./target/release/capture "$id" 120 "$RUNNER_TEMP/sports/$id" > "$RUNNER_TEMP/$id.log" 2>&1 &
+            pids+=($!)
+          done
+          status=0
+          for p in "${pids[@]}"; do wait "$p" || status=1; done
+          for id in 52516 52569 52585; do
+            tail -c 4000 "$RUNNER_TEMP/$id.log"
+            if test -d "$RUNNER_TEMP/sports/$id"; then
+              cp Cargo.lock "$RUNNER_TEMP/sports/$id/"
+              (cd "$RUNNER_TEMP/sports/$id" && sha256sum *.json *.jsonl Cargo.lock > SHA256SUMS)
+            fi
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nba-public-tapes
+          path: ${{ runner.temp }}/sports
+          retention-days: 30

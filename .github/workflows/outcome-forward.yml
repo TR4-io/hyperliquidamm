@@ -1,0 +1,56 @@
+name: Frozen forward outcome paper run
+on:
+  push:
+    branches: [outcome-market-research]
+    paths: ['.github/workflows/outcome-forward.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Wait for discovery tape to close
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 40); do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46726098084" --jq '.conclusion // "waiting"')
+            if [[ "$status" == success ]]; then exit 0; fi
+            if [[ "$status" != waiting ]]; then exit 1; fi
+            sleep 10
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: official-outcome-tape
+          path: ${{ runner.temp }}/original
+          run-id: 46726098084
+          github-token: ${{ github.token }}
+      - name: Use the same locked build and collect a fresh nonoverlapping tape
+        working-directory: research/outcomes/rust
+        run: |
+          cp "$RUNNER_TEMP/original/Cargo.lock" Cargo.lock
+          cargo build --release --locked --bins
+          ./target/release/capture btc-daily 1200 "$RUNNER_TEMP/forward"
+          cp Cargo.lock "$RUNNER_TEMP/forward/Cargo.lock"
+          cd "$RUNNER_TEMP/forward"
+          sha256sum *.json *.jsonl Cargo.lock > SHA256SUMS
+      - name: Score frozen policies on the forward window
+        run: |
+          mkdir -p "$RUNNER_TEMP/result"
+          research/outcomes/rust/target/release/audit_capture "$RUNNER_TEMP/forward" | tee "$RUNNER_TEMP/result/audit.json"
+          python3 research/outcomes/study.py "$RUNNER_TEMP/forward" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/result"
+          python3 research/outcomes/pack_tape.py "$RUNNER_TEMP/forward" "$RUNNER_TEMP/result/paper-tape.zip"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frozen-forward-paper
+          path: |
+            ${{ runner.temp }}/result
+            ${{ runner.temp }}/forward
+          retention-days: 30

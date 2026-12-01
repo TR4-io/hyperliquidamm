@@ -1,3 +1,4 @@
+#![recursion_limit="512"]
 //! Offline replay of one primary HIP-4 outcome coin. All amounts are payout-collateral units.
 #[path = "../strategy.rs"]
 mod strategy;
@@ -134,54 +135,77 @@ fn read_tape(path:&str,coin:&str,expiry:i64)->Result<Tape>{
     Ok(tape)
 }
 
+#[derive(Clone,Copy)]
 struct Live{order:Order,active:i64}
 struct Pending{at:i64,quotes:Quotes}
 struct Mark{time:i64,buy:bool,price:f64,qty:f64}
 struct Sim<'a>{
-    cfg:&'a Config, mode:Mode,delay:i64,allocation:f64,expiry:i64,account:Account,
+    planned_end:Option<i64>,cfg:&'a Config, mode:Mode,delay:i64,allocation:f64,expiry:i64,account:Account,
     bid:Option<Live>,ask:Option<Live>,pending:Option<Pending>,next:i64,
     buys:u64,sells:u64,maker_cost:f64,taker_cost:f64,peak:f64,max_dd:f64,halt:bool,
     mark_queue:VecDeque<Mark>,marked:u64,markout:f64,turnover:f64, decisions:u64, unsafe_marks:u64,
-    rejected:u64,split:bool,
+    last_consuming_trade:Option<i64>,rejected:u64,split:bool,stop_at:Option<i64>,unpriced_halt:bool,last_close_book:Option<i64>,
+    min_notional:f64,size_factor:f64,late_candidates:u64,ambiguous:u64,stale_throughs:u64,retired:Vec<(i64,Option<Live>,Option<Live>)>,retired_at:Option<i64>,fill_mid_edge:f64,marked_fees:f64,
 }
 
 impl<'a> Sim<'a>{
     fn new(mode:Mode,cfg:&'a Config,delay:i64,allocation:f64,expiry:i64)->Self{
-        Self{cfg,mode,delay,allocation,expiry,account:Account{cash:WEALTH,yes:0.0,no:0.0},
+        Self{planned_end:None,cfg,mode,delay,allocation,expiry,account:Account{cash:WEALTH,yes:0.0,no:0.0},
             bid:None,ask:None,pending:None,next:0,buys:0,sells:0,maker_cost:0.0,taker_cost:0.0,
             peak:WEALTH,max_dd:0.0,halt:false,mark_queue:VecDeque::new(),marked:0,markout:0.0,
-            turnover:0.0,decisions:0,unsafe_marks:0,rejected:0,split:false}
+            turnover:0.0,decisions:0,unsafe_marks:0,last_consuming_trade:None,rejected:0,split:false,stop_at:None,unpriced_halt:false,last_close_book:None,min_notional:10.0,size_factor:1.0,late_candidates:0,ambiguous:0,stale_throughs:0,retired:vec![],retired_at:None,fill_mid_edge:0.0,marked_fees:0.0}
     }
-    fn stop(&mut self){
-        self.halt=true;self.bid=None;self.ask=None;self.pending=None;
+    fn executable(&self,d:&Depth,now:i64)->bool{
+        d.fresh(now) && self.last_consuming_trade.is_none_or(|ts|d.ts>ts)
+    }
+    fn request_stop(&mut self, now:i64, unpriced:bool){
+        if self.stop_at.is_none(){
+            self.halt=!unpriced; self.unpriced_halt=unpriced;
+            self.stop_at=Some(now+self.delay); self.pending=None;
+        }
+    }
+    fn close_stopped(&mut self,d:&Depth,now:i64){
+        if !self.stop_at.is_some_and(|at|now>=at){return}
+        let at=self.stop_at.unwrap();
+        self.retire(at);
+        if d.recv<at || d.ts<at || !self.executable(d,now)||self.last_close_book==Some(d.ts){return}
+        let (a,cost)=d.liquidate(&self.account,self.cfg.taker_fee);
+        self.account=a; self.taker_cost+=cost;self.last_close_book=Some(d.ts);
     }
     fn mark(&mut self,d:&Depth,now:i64) {
         let (exit,_)=d.liquidate(&self.account,self.cfg.taker_fee);
-        if exit.yes+exit.no>1e-8 || !d.fresh(now){
-            if self.account.yes!=self.account.no {self.unsafe_marks+=1;}
-            if exit.yes+exit.no>1e-8 || !d.fresh(now) {return}
+        if exit.yes+exit.no>1e-8 || (!d.fresh(now) && (self.account.yes-self.account.no).abs()>1e-8) {
+            self.unsafe_marks+=1;self.request_stop(now,true);return
         }
         self.peak=self.peak.max(exit.cash);
         self.max_dd=self.max_dd.max((self.peak-exit.cash)/self.peak);
-        if self.max_dd>=0.10 && !self.halt{
-            self.stop();let(a,fee)=d.liquidate(&self.account,self.cfg.taker_fee);
-            self.account=a;self.taker_cost+=fee;
-        }
+        if self.max_dd>=0.10 { self.request_stop(now,false); }
+    }
+    fn retire(&mut self,at:i64){
+        let b=self.bid.take();let a=self.ask.take();
+        if b.is_some() || a.is_some(){self.retired.push((at,b,a));}
+        self.retired_at=Some(at);
     }
     fn activate(&mut self,now:i64,d:&Depth){
         if !self.pending.as_ref().is_some_and(|p|p.at<=now){return}
         let p=self.pending.take().unwrap();
-        self.bid=None;self.ask=None;
-        if self.halt||!d.fresh(now){return}
+        self.retire(p.at);
+        let activated=p.at.max(d.recv);
+        if self.stop_at.is_some()||!d.fresh(now){return}
         let Some(top)=d.top()else{return};
+        if self.account.worst_terminal_after_orders(p.quotes.bid.as_slice(),p.quotes.ask.as_slice(),self.cfg.maker_fee,self.cfg.taker_fee)
+            .is_none_or(|worst|worst < 0.90*self.peak) {
+            self.rejected+=(p.quotes.bid.is_some() as u64)+(p.quotes.ask.is_some() as u64);
+            return;
+        }
         if let Some(o)=p.quotes.bid {
-            if o.price<top.ask && o.price*o.size*(1.0+self.cfg.maker_fee)<=self.account.cash+1e-9{
-                self.bid=Some(Live{order:o,active:p.at})
+            if o.price*o.size>=self.min_notional && o.price<top.ask && self.account.yes-self.account.no+o.size<=self.cfg.inventory_limit+1e-9 && o.price*o.size*(1.0+self.cfg.maker_fee)<=self.account.cash+1e-9{
+                self.bid=Some(Live{order:o,active:activated})
             }else{self.rejected+=1}
         }
         if let Some(o)=p.quotes.ask{
-            if o.price>top.bid && o.size<=self.account.yes+1e-9{
-                self.ask=Some(Live{order:o,active:p.at})
+            if o.price*o.size>=self.min_notional && o.price>top.bid && self.account.no-self.account.yes+o.size<=self.cfg.inventory_limit+1e-9 && o.size<=self.account.yes+1e-9{
+                self.ask=Some(Live{order:o,active:activated})
             }else{self.rejected+=1}
         }
     }
@@ -190,14 +214,15 @@ impl<'a> Sim<'a>{
             while self.mark_queue.front().is_some_and(|m|m.time<=d.ts){
                 let m=self.mark_queue.pop_front().unwrap();
                 if d.ts-m.time<=MAX_BOOK_AGE{
-                    self.marked+=1;self.markout+=(if m.buy{1.0}else{-1.0})*((top.bid+top.ask)/2.0-m.price)*m.qty;
+                    self.marked+=1;self.marked_fees+=m.qty*m.price*self.cfg.maker_fee;self.markout+=(if m.buy{1.0}else{-1.0})*((top.bid+top.ask)/2.0-m.price)*m.qty;
                 }
             }
         }
-        self.mark(d,now);
-        if self.halt {return}
+        if self.executable(d,now) {self.mark(d,now);}
+        else if !d.fresh(now) {self.mark(d,now);}
+        if self.stop_at.is_some(){self.close_stopped(d,now);return}
         if !d.fresh(now)||d.top().is_none(){
-            self.bid=None;self.ask=None;self.pending=None;return
+            self.pending=Some(Pending{at:now+self.delay,quotes:Quotes::default()});return
         }
         if !self.split && self.allocation>0.0{
             self.account.split(self.allocation).expect("validated split");
@@ -205,18 +230,34 @@ impl<'a> Sim<'a>{
         }
         self.activate(now,d);
         if now<self.next||self.pending.is_some() || now+self.delay>=self.expiry{return}
+        if self.planned_end.is_some_and(|end|now+self.delay>=end-MAX_BOOK_AGE-self.delay){return}
         let qs=strategy::quotes(self.mode,d.top().unwrap(),self.account,self.cfg);
         self.pending=Some(Pending{at:now+self.delay,quotes:qs});self.next=now+REFRESH_MS;
         self.decisions+=1;
         self.activate(now,d);
     }
     fn on_trade(&mut self,r:i64,t:Trade,d:&Depth){
-        if self.halt{return}
+        if let Some(b)=d.top(){
+            if (t.buy && t.px>=b.ask)||(!t.buy && t.px<=b.bid){
+                self.last_consuming_trade=Some(t.ts.max(self.last_consuming_trade.unwrap_or(0)));
+            }
+        }
+        self.close_stopped(d,r);
         self.activate(r,d);
-        if !d.fresh(r)||t.ts>r||t.ts<d.ts-MAX_BOOK_AGE{return}
+        if self.retired_at.is_some_and(|at|t.ts<at && at<=r){self.late_candidates+=1;}
+        let idx=self.retired.partition_point(|(end,_,_)|*end<t.ts);
+        if let Some((end,b,a))=self.retired.get(idx){
+            let old=if t.buy{a}else{b};
+            if *end<=r && old.is_some_and(|l| l.active<t.ts && t.sz>=self.size_factor*l.order.size && if t.buy{t.px>l.order.price}else{t.px<l.order.price}){
+                self.ambiguous+=1;
+            }
+        }
+        if self.stop_at.is_some_and(|at|r>=at){return}
+        let unusable=!d.fresh(r)||t.ts>r||t.ts<d.ts-MAX_BOOK_AGE;
         let slot=if t.buy{&mut self.ask}else{&mut self.bid};
         let Some(l)=slot.as_ref()else{return};
-        if t.ts<=l.active || t.sz<l.order.size || if t.buy{t.px<=l.order.price}else{t.px>=l.order.price}{return}
+        if t.ts<=l.active || t.sz<l.order.size*self.size_factor || if t.buy{t.px<=l.order.price}else{t.px>=l.order.price}{return}
+        if unusable{self.stale_throughs+=1;return}
         let o=slot.take().unwrap().order;
         let value=o.size*o.price;
         let fee=value*self.cfg.maker_fee;
@@ -224,12 +265,24 @@ impl<'a> Sim<'a>{
         else{self.account.cash-=value+fee;self.account.yes+=o.size;self.buys+=1}
         self.maker_cost+=fee;self.turnover+=value;
         // Markout horizon is measured from fill to an observable future book.
-        self.mark_queue.push_back(Mark{time:r+30_000,buy:!t.buy,price:o.price,qty:o.size});
-        self.mark(d,r);
+        if let Some(b)=d.top(){self.fill_mid_edge+= (if t.buy{-1.0}else{1.0})*((b.bid+b.ask)*0.5-o.price)*o.size;}
+        // Monotone receipt-order queue; use exchange time to determine the markout horizon.
+        let position=self.mark_queue.partition_point(|m| m.time<=t.ts+30_000);
+        self.mark_queue.insert(position,Mark{time:t.ts+30_000,buy:!t.buy,price:o.price,qty:o.size});
+        self.last_consuming_trade=Some(t.ts.max(self.last_consuming_trade.unwrap_or(0)));
     }
     fn run(mut self,t:&Tape)->Value{
-        let mut last=None;
+        let mut last:Option<&Depth>=None;
         for e in &t.events{
+            let now=match e {Event::Book(d)=>d.recv,Event::Trades(r,_)=>*r};
+            if let Some(end)=self.planned_end{
+                if now>=end{break}
+                let stop=end-MAX_BOOK_AGE-self.delay;
+                if now>=stop && self.stop_at.is_none(){
+                    if let Some(d)=last{self.activate(stop,d);}
+                    self.stop_at=Some(stop+self.delay);self.pending=None;
+                }
+            }
             match e{
                 Event::Book(d)=>{self.on_book(d.recv,d);last=Some(d);}
                 Event::Trades(r,batch)=>if let Some(d)=last{
@@ -239,43 +292,170 @@ impl<'a> Sim<'a>{
         }
         let d=last.unwrap();
         let pre= json!({"yes":self.account.yes,"no":self.account.no,"cash":self.account.cash});
-        let (closed,fee)=if d.fresh(t.end){d.liquidate(&self.account,self.cfg.taker_fee)}
+        let (conditional,conditional_fee)=if self.executable(d,t.end)&&self.last_close_book!=Some(d.ts) && self.stop_at.is_none_or(|at|at<=t.end){d.liquidate(&self.account,self.cfg.taker_fee)}
         else{
             let pairs=self.account.yes.min(self.account.no);
             (Account{cash:self.account.cash+pairs,yes:self.account.yes-pairs,no:self.account.no-pairs},0.0)
         };
+        let (closed,fee)=if self.planned_end.is_some(){(self.account,0.0)}else{(conditional,conditional_fee)};
+        let drained=self.mode==Mode::Cash || self.last_close_book.is_some();
         let flat=closed.yes+closed.no<1e-8;
+        if flat {self.max_dd=self.max_dd.max((self.peak-closed.cash)/self.peak);if self.max_dd>=0.10 {self.halt=true;}}
         json!({"fillsBuy":self.buys,"fillsSell":self.sells,"decisions":self.decisions,"tradeNotional":self.turnover,
             "beforeClose":pre,"endingCash":closed.cash,"unliquidatedYes":closed.yes,"unliquidatedNo":closed.no,
-            "netPnl":if flat{Some(closed.cash-WEALTH)}else{None},"flat":flat,"drawdownHalt":self.halt,
-            "maxDrawdownFractionAtPricedEvents":self.max_dd,"unpricedInventoryEvents":self.unsafe_marks,
+            "scheduledEndMs":self.planned_end,"postCancelBookObserved":drained,
+            "conditionalLastFrameNetPnl":if conditional.yes+conditional.no<1e-8{Some(conditional.cash-WEALTH)}else{None},"ambiguousLateThroughs":self.ambiguous,"ambiguousStaleThroughs":self.stale_throughs,"netPnl":if self.planned_end.is_some() && drained && flat && self.ambiguous==0 && self.stale_throughs==0 && self.unsafe_marks==0{Some(closed.cash-WEALTH)}else{None},"flat":flat,"drawdownHalt":self.halt,
+            "unpricedRiskHalt":self.unpriced_halt,"latePrintsAcrossActivation":self.late_candidates,"maxDrawdownFractionAtPricedEvents":self.max_dd,"unpricedInventoryEvents":self.unsafe_marks,
             "makerFees":self.maker_cost,"takerFees":self.taker_cost+fee,"rejectedAtActivation":self.rejected,
-            "markouts30sObserved":self.marked,"markout30sCollateralSum":self.markout,"initialSplit":self.split})
+            "markouts30sObserved":self.marked,"markout30sCollateralSum":self.markout,"markout30sAfterMakerFees":self.markout-self.marked_fees,"signedFillToLastMid":self.fill_mid_edge,
+            "markouts30sUnavailable":self.buys+self.sells-self.marked,
+            "inventoryRevaluationAndExitBasis":if flat{Some(closed.cash-WEALTH+self.maker_cost+self.taker_cost+fee-self.fill_mid_edge)}else{None},"initialSplit":self.split})
     }
 }
 
+fn scheduled_end(events:&str,coin:&str)->Result<i64>{
+    let path=std::path::Path::new(events).with_file_name("manifest.json");
+    let m:Value=serde_json::from_reader(File::open(path).map_err(|e|format!("missing capture manifest: {e}"))?).map_err(|e|e.to_string())?;
+    if m["complete"]!=true || m["instrument"]!=coin{return Err("incomplete or wrong-instrument capture manifest".into())}
+    let start=time(&m["coverage"],"captureStartMs")?;
+    let sec=m["requestedSeconds"].as_i64().filter(|s|(1..=86400).contains(s)).ok_or("invalid requested duration")?;
+    Ok(start+sec*1000)
+}
 fn run()->Result<()>{
     let args:Vec<_>=env::args().skip(1).collect();
-    if !(3..=6).contains(&args.len()){return Err("usage: replay EVENTS.jsonl PRIMARY_COIN EXPIRY_MS [DELAY_MS [MAKER_BPS [TAKER_BPS]]]".into())}
+    if !(3..=9).contains(&args.len()){return Err("usage: replay EVENTS.jsonl PRIMARY_COIN EXPIRY_MS [DELAY_MS [MAKER_BPS [TAKER_BPS [MIN_NOTIONAL [TRADE_SIZE_FACTOR [CLIP_SHARES]]]]]]".into())}
     let expiry:i64=args[2].parse().map_err(|_|"invalid expiry")?;
     let delay:i64=args.get(3).map(String::as_str).unwrap_or("500").parse().map_err(|_|"invalid delay")?;
     let fee=|i:usize,base:&str|->Result<f64>{let n:f64=args.get(i).map(String::as_str).unwrap_or(base).parse().map_err(|_|"invalid fee")?;
         if !n.is_finite()||!(0.0..=1000.0).contains(&n){return Err("fee outside stress range".into())}Ok(n/10000.0)};
     if !(0..=60_000).contains(&delay){return Err("invalid delay".into())}
-    let cfg=Config{maker_fee:fee(4,"4")?,taker_fee:fee(5,"7")?,..Config::default()};
-    let tape=read_tape(&args[0],&args[1],expiry)?;
+    let param=|i:usize,base:&str,min:f64| -> Result<f64> {
+        args.get(i).map(String::as_str).unwrap_or(base).parse::<f64>().ok()
+            .filter(|q|q.is_finite() && *q>=min).ok_or_else(||"invalid replay assumption".into())
+    };
+    let minimum=param(6,"10",0.0)?;
+    let factor=param(7,"1",1.0)?;
+    let cfg=Config{clip:param(8,"50",1.0)?,min_notional:minimum,maker_fee:fee(4,"4")?,taker_fee:fee(5,"7")?,..Config::default()};
+    if !cfg.valid(){return Err("invalid clip/config".into())}
+    let end=scheduled_end(&args[0],&args[1])?.min(expiry);
+    let execute=|mode,allocation,tape:&Tape| {
+        let mut sim=Sim::new(mode,&cfg,delay,allocation,expiry);
+        sim.planned_end=Some(end);sim.min_notional=minimum;sim.size_factor=factor;sim.run(tape)
+    };
+    let tape=read_tape(&args[0],&args[1],end)?;
     let report=json!({"coin":args[1],"expiryMs":expiry,"firstBookReceivedMs":tape.start,"endReceivedMs":tape.end,
         "preExpiryBooks":tape.books,"preExpiryUniqueTrades":tape.trades,"duplicateTrades":tape.duplicates,
-        "excludedPostExpiry":tape.outside,"maxReceiptBookGapMs":tape.max_book_gap,
+        "excludedAtOrAfterCutoff":tape.outside,"predeterminedEndMs":end,"maxReceiptBookGapMs":tape.max_book_gap,
         "assumptions":{"initialPayoutCollateral":WEALTH,"initialPairedClaimsPerActivePolicy":100,
-        "makerBps":cfg.maker_fee*10000.0,"takerBps":cfg.taker_fee*10000.0,"feeBasis":"flat collateral notional stress; actual fees unverified",
+        "makerBps":cfg.maker_fee*10000.0,"takerBps":cfg.taker_fee*10000.0,"settlementFeeStressForRiskFloor":cfg.taker_fee,"feeBasis":"flat collateral notional stress; actual fees unverified",
         "delayMs":delay,"refreshMs":REFRESH_MS,"maxBookAgeMs":MAX_BOOK_AGE,"clipShares":cfg.clip,
-        "tick":cfg.tick,"lot":cfg.lot,"riskGamma":cfg.gamma,"inventoryLimit":cfg.inventory_limit,"buffer":cfg.buffer,
-        "execution":"One primary book, whole-order strict size-qualified trade-through. Receiver-clock decisions; both trade and receipt must be after activation. Zero split/merge fee; all amounts are payout-collateral units. Displayed close with no market impact beyond visible depth."},
-        "riskAdjusted":Sim::new(Mode::RiskAdjusted,&cfg,delay,100.0,expiry).run(&tape),
-        "touch":Sim::new(Mode::Touch,&cfg,delay,100.0,expiry).run(&tape),
-        "cash":Sim::new(Mode::Cash,&cfg,delay,0.0,expiry).run(&tape)});
+        "minNotionalScenario":minimum,"tradeSizeFactor":factor,"tick":cfg.tick,"lot":cfg.lot,"riskGamma":cfg.gamma,"inventoryLimit":cfg.inventory_limit,"buffer":cfg.buffer,
+        "terminalClose":"Cutoff predeclared by capture clock and expiry. Start cancel at cutoff minus delay minus 10 seconds. After cancellation, require fresh book with exchange and receipt times after effectiveness to flatten unmatched inventory. Residual or missing qualifying book makes headline P&L unavailable. Delayed cancels on drawdown; gaps, delayed prints and pending cancels create unobserved risks.","execution":"One primary book; effective activation is no earlier than receipt of the book used for post-only checks. Confirmed retrospective throughs of retired orders invalidate netPnl. Whole-order strict size-qualified trade-through. Receiver-clock decisions; both trade and receipt must be after activation. Zero split/merge fee; all amounts are payout-collateral units. Displayed close with no market impact beyond visible depth."},
+        "riskAdjusted":execute(Mode::RiskAdjusted,100.0,&tape),
+        "touch":execute(Mode::Touch,100.0,&tape),
+        "cash":execute(Mode::Cash,0.0,&tape)});
     println!("{}",serde_json::to_string_pretty(&report).unwrap());
     Ok(())
 }
 fn main(){if let Err(e)=run(){eprintln!("{e}");std::process::exit(1)}}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn depth(t:i64)->Depth{Depth{ts:t,recv:t,bids:vec![(0.45,1000.0)],asks:vec![(0.55,1000.0)]}}
+    fn trade(ts:i64,price:f64,size:f64)->Trade {Trade{ts,buy:false,px:price,sz:size}}
+    #[test]
+    fn activation_strict_through_size_and_duplicate_consumption() {
+        let cfg=Config{clip:25.0,..Config::default()};let d=depth(1_000);
+        let mut sim=Sim::new(Mode::Touch,&cfg,500,100.0,50_000);
+        sim.on_book(1000,&d);
+        sim.on_trade(1499,trade(1499,0.44,25.0),&d);
+        sim.on_trade(1500,trade(1500,0.44,25.0),&d);
+        sim.on_trade(1501,trade(1499,0.44,25.0),&d);
+        sim.on_trade(1502,trade(1502,0.45,25.0),&d);
+        sim.on_trade(1503,trade(1503,0.44,24.0),&d);
+        assert_eq!(sim.buys,0);
+        sim.on_trade(1504,trade(1504,0.44,25.0),&d);
+        sim.on_trade(1505,trade(1505,0.44,25.0),&d);
+        assert_eq!(sim.buys,1);assert_eq!(sim.account.yes,125.0);
+        assert!((sim.maker_cost-25.0*0.45*cfg.maker_fee).abs()<1e-9);
+    }
+    #[test]
+    fn retired_late_through_invalidates_reported_result(){
+        let cfg=Config{clip:25.0,..Config::default()};let mut sim=Sim::new(Mode::Touch,&cfg,500,100.0,50_000);
+        sim.on_book(1000,&depth(1000));sim.on_book(1500,&depth(1500));
+        sim.on_book(6000,&depth(6000));sim.on_book(6500,&depth(6500));
+        sim.on_trade(6600,trade(6400,0.44,25.0),&depth(6500));
+        assert_eq!(sim.buys,0);assert_eq!(sim.ambiguous,1);
+    }
+    #[test]
+    fn crossing_replacement_is_rejected_at_arrival() {
+        let cfg=Config{clip:25.0,..Config::default()};let mut sim=Sim::new(Mode::Touch,&cfg,500,100.0,50_000);
+        sim.on_book(1_000,&depth(1000));
+        let d=Depth{ts:1500,recv:1500,bids:vec![(0.40,500.0)],asks:vec![(0.44,500.0)]};
+        sim.on_book(1500,&d);
+        assert!(sim.bid.is_none());assert_eq!(sim.rejected,1);
+    }
+    #[test]
+    fn cannot_mark_or_flatten_unseen_residual_depth() {
+        let cfg=Config::default();let mut sim=Sim::new(Mode::Cash,&cfg,100,0.0,50_000);
+        sim.account=Account{cash:9980.0,yes:12.0,no:2.0};
+        let d=Depth{ts:1000,recv:1000,bids:vec![(0.4,1.0)],asks:vec![(0.6,10.0)]};
+        sim.on_book(1000,&d);
+        assert!(sim.unpriced_halt);assert_eq!(sim.account.yes,12.0);
+        sim.close_stopped(&d,1100);assert_eq!(sim.account.yes,12.0);
+        let d=Depth{ts:1101,recv:1101,..d};
+        sim.close_stopped(&d,1101);assert_eq!(sim.account.yes,9.0);
+        sim.close_stopped(&d,1102);assert_eq!(sim.account.yes,9.0);
+    }
+    #[test]
+    fn drawdown_halt_remains_latched_after_delayed_close() {
+        let cfg=Config::default();let mut sim=Sim::new(Mode::Touch,&cfg,100,0.0,50_000);
+        sim.account=Account{cash:8900.0,yes:100.0,no:0.0};let d=depth(1000);
+        sim.on_book(1000,&d);assert!(sim.halt);assert_eq!(sim.account.yes,100.0);
+        sim.on_book(1100,&depth(1100));assert_eq!(sim.account.yes,0.0);
+        assert!(sim.pending.is_none());assert!(sim.max_dd>=0.1);
+    }
+    #[test]
+    fn scheduled_drain_requires_post_effective_snapshot(){
+        let cfg=Config{clip:25.0,..Config::default()};
+        let mut t=Tape{events:vec![Event::Book(depth(1000)),Event::Book(depth(2000)),
+            Event::Trades(6900,vec![trade(6900,0.44,25.0)])],duplicates:0,outside:0,
+            max_book_gap:1000,books:2,trades:1,start:1000,end:6900};
+        let run=|t:&Tape| {let mut sim=Sim::new(Mode::Touch,&cfg,500,100.0,99_000);
+            sim.planned_end=Some(17_000);sim.run(t)};
+        let incomplete=run(&t);
+        assert_eq!(incomplete["fillsBuy"],1);assert_eq!(incomplete["postCancelBookObserved"],false);
+        assert!(incomplete["netPnl"].is_null());
+        t.events.push(Event::Book(depth(7100)));t.end=7100;
+        let complete=run(&t);
+        assert_eq!(complete["flat"],true);assert_eq!(complete["postCancelBookObserved"],true);
+        assert!(complete["netPnl"].is_number());
+    }
+    #[test]
+    fn stale_through_of_live_quote_invalidates_pnl(){
+        let cfg=Config{clip:25.0,..Config::default()};
+        let t=Tape{events:vec![Event::Book(depth(1000)), Event::Book(depth(1500)),
+                   Event::Trades(12000,vec![trade(12000,0.44,25.0)])],
+            duplicates:0,outside:0,max_book_gap:500,books:2,trades:1,start:1000,end:12000};
+        let v=Sim::new(Mode::Touch,&cfg,500,100.0,50_000).run(&t);
+        assert_eq!(v["ambiguousStaleThroughs"],1);assert!(v["netPnl"].is_null());
+    }
+    #[test]
+    fn terminal_trade_cannot_liquidate_against_consumed_depth(){
+        let cfg=Config{clip:25.0,..Config::default()};
+        let d=depth(1000);
+        let t=Tape{events:vec![Event::Book(d),Event::Trades(1501,vec![trade(1501,0.44,25.0)])],
+            duplicates:0,outside:0,max_book_gap:0,books:1,trades:1,start:1000,end:1501};
+        let v=Sim::new(Mode::Touch,&cfg,500,100.0,50_000).run(&t);
+        assert_eq!(v["fillsBuy"],1);assert_eq!(v["flat"],false);assert!(v["netPnl"].is_null());
+        assert_eq!(v["unliquidatedYes"],25.0);
+    }
+    #[test]
+    fn complete_pairs_merge_before_unpaired_depth_walk() {
+        let d=Depth{ts:1000,recv:1000,bids:vec![],asks:vec![(0.55,1.0),(0.60,2.0)]};
+        let (a,fee)=d.liquidate(&Account{cash:9.0,yes:2.0,no:6.0},0.01);
+        assert!((a.no-1.0).abs()<1e-9);assert_eq!(a.yes,0.0);
+        assert!((fee-0.0125).abs()<1e-9);assert!((a.cash-12.2375).abs()<1e-9);
+    }
+}

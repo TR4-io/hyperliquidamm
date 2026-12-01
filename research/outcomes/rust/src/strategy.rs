@@ -40,11 +40,13 @@ impl Account {
     }
 
     /// Lower terminal wealth over both resolutions and every fill subset at stated limits.
+    /// Haircut each winning share by the configured settlement-fee stress, even on complete pairs.
     /// Include pending cancels in the order slices. Independent cash and claim reserves
     /// prevent a possible ask fill from financing an already live bid.
-    pub fn worst_terminal_after_orders(&self, bids: &[Order], asks: &[Order], maker_fee: f64) -> Option<f64> {
-        if !self.valid() || !(0.0..1.0).contains(&maker_fee) { return None; }
-        let (mut lose_yes, mut win_yes) = (self.cash + self.no, self.cash + self.yes);
+    pub fn worst_terminal_after_orders(&self, bids: &[Order], asks: &[Order], maker_fee: f64, settlement_fee: f64) -> Option<f64> {
+        if !self.valid() || !(0.0..1.0).contains(&maker_fee) || !(0.0..1.0).contains(&settlement_fee) { return None; }
+        let payout = 1.0 - settlement_fee;
+        let (mut lose_yes, mut win_yes) = (self.cash + payout*self.no, self.cash + payout*self.yes);
         let (mut cash_reserved, mut shares_reserved) = (0.0, 0.0);
         for (buy, orders) in [(true,bids), (false,asks)] {
             for order in orders {
@@ -59,7 +61,7 @@ impl Account {
                     (order.size * order.price * (1.0 - maker_fee), -order.size)
                 };
                 lose_yes += cash_delta.min(0.0);
-                win_yes += (cash_delta + claim_delta).min(0.0);
+                win_yes += (cash_delta + payout*claim_delta).min(0.0);
             }
         }
         if cash_reserved > self.cash || shares_reserved > self.yes || !lose_yes.is_finite() || !win_yes.is_finite() {
@@ -96,6 +98,7 @@ pub struct Config {
     pub tick: f64,
     pub lot: f64,
     pub clip: f64,
+    pub min_notional: f64,
     pub inventory_limit: f64,
     pub gamma: f64,
     pub buffer: f64,
@@ -105,7 +108,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tick: 0.001, lot: 1.0, clip: 10.0, inventory_limit: 100.0,
+        Self { tick: 0.001, lot: 1.0, clip: 50.0, min_notional: 10.0, inventory_limit: 100.0,
                gamma: 0.001, buffer: 0.005, maker_fee: 0.001, taker_fee: 0.003 }
     }
 }
@@ -114,6 +117,7 @@ impl Config {
     pub fn valid(&self) -> bool {
         self.tick > 0.0 && self.tick < 0.5 && self.lot.is_finite() && self.lot > 0.0
             && self.clip.is_finite() && self.clip >= self.lot
+            && self.min_notional.is_finite() && self.min_notional >= 0.0
             && self.inventory_limit.is_finite() && self.inventory_limit >= self.lot
             && self.gamma.is_finite() && self.gamma >= 0.0
             && self.buffer.is_finite() && self.buffer >= 0.0
@@ -181,7 +185,8 @@ pub fn quotes(mode: Mode, book: Book, account: Account, config: &Config) -> Quot
             let affordable = (account.cash / (price * (1.0 + config.maker_fee)) / config.lot).floor();
             size = size.min(affordable * config.lot);
         }
-        (size >= config.lot && size.is_finite()).then_some(Order { price, size })
+        (size >= config.lot && size.is_finite() && price * size >= config.min_notional)
+            .then_some(Order { price, size })
     };
     Quotes { bid: make(true), ask: make(false) }
 }
@@ -234,14 +239,26 @@ mod strategy_tests {
         let a=Account{cash:11.0,yes:20.0,no:15.0};
         let bid=Order{price:0.6,size:10.0};
         let ask=Order{price:0.8,size:10.0};
-        assert_eq!(a.worst_terminal_after_orders(&[bid], &[ask],0.0),Some(20.0));
-        assert_eq!(a.worst_terminal_after_orders(&[bid,bid], &[ask],0.0),None);
-        assert_eq!(a.worst_terminal_after_orders(&[], &[ask,ask,ask],0.0),None);
+        assert_eq!(a.worst_terminal_after_orders(&[bid], &[ask],0.0,0.0),Some(20.0));
+        assert_eq!(a.worst_terminal_after_orders(&[bid], &[ask],0.0,0.1),Some(18.5));
+        assert_eq!(a.worst_terminal_after_orders(&[bid,bid], &[ask],0.0,0.0),None);
+        assert_eq!(a.worst_terminal_after_orders(&[], &[ask,ask,ask],0.0,0.0),None);
+    }
+
+    #[test]
+    fn notional_gate_applies_after_cash_or_inventory_clips() {
+        let cfg=Config::default();
+        let a=Account{cash:5.0,yes:1.0,no:0.0};
+        let q=quotes(Mode::Touch,book(),a,&cfg);
+        assert!(q.bid.is_none() && q.ask.is_none());
+        let q=quotes(Mode::Touch,book(),funded(),&cfg);
+        assert!(q.bid.unwrap().price*q.bid.unwrap().size >= cfg.min_notional);
+        assert!(q.ask.unwrap().price*q.ask.unwrap().size >= cfg.min_notional);
     }
 
     #[test]
     fn risk_and_fees_widen_both_quotes_outward() {
-        let cfg=Config{gamma:0.1,buffer:0.01,..Config::default()};
+        let cfg=Config{gamma:0.02,buffer:0.01,..Config::default()};
         let q=quotes(Mode::RiskAdjusted,book(),funded(),&cfg);
         assert!(q.bid.unwrap().price<book().bid && q.ask.unwrap().price>book().ask);
         let bad=Book{bid:f64::NAN,..book()};

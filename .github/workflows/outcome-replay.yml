@@ -1,0 +1,59 @@
+name: Outcome paper replay
+on:
+  push:
+    branches: [outcome-market-research]
+    paths:
+      - 'research/outcomes/rust/src/strategy.rs'
+      - 'research/outcomes/rust/src/bin/replay.rs'
+      - 'research/outcomes/rust/src/bin/audit_capture.rs'
+      - 'research/outcomes/study.py'
+      - '.github/workflows/outcome-replay.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CAPTURE_RUN: "46726098084"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Rust regression fixtures
+        working-directory: research/outcomes/rust
+        run: cargo test --release
+      - name: Wait for the original official tape
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 80); do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CAPTURE_RUN" --jq '.conclusion // "waiting"')
+            if [[ "$result" == success ]]; then exit 0; fi
+            if [[ "$result" != waiting ]]; then exit 1; fi
+            sleep 10
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: official-outcome-tape
+          path: ${{ runner.temp }}/tape
+          run-id: 46726098084
+          github-token: ${{ github.token }}
+      - name: Build and test with original dependency lock
+        working-directory: research/outcomes/rust
+        run: |
+          cp "$RUNNER_TEMP/tape/Cargo.lock" Cargo.lock
+          cargo test --locked --release
+          cargo build --locked --release --bins
+      - name: Replay fixed scenarios
+        run: |
+          mkdir -p "$RUNNER_TEMP/evaluation"
+          research/outcomes/rust/target/release/audit_capture "$RUNNER_TEMP/tape" | tee "$RUNNER_TEMP/evaluation/audit.json"
+          python3 research/outcomes/study.py "$RUNNER_TEMP/tape" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/evaluation"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evaluation
+          path: ${{ runner.temp }}/evaluation
+          retention-days: 30

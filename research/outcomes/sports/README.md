@@ -28,9 +28,11 @@ The official winner template maps the first and second claims to named participa
 
 ## Run
 
-From the repository root, build the Rust bins and replay the unpacked tapes. Set `tapes` to the directory containing the three numeric game directories from the source artifact.
+From the repository root, build the Rust bins and replay the unpacked tapes. The [portable NBA packet](data/nba-pregame-20261201.zip) contains all three games and the dependency lock. Its replay results matched the original source captures byte for byte in all 15 game/scenario combinations.
 
 ```bash
+tapes=$(mktemp -d)
+unzip -q research/outcomes/sports/data/nba-pregame-20261201.zip -d "$tapes"
 crate=research/outcomes/rust
 cp "$tapes/52516/Cargo.lock" "$crate/Cargo.lock"
 cargo test --release --locked --manifest-path "$crate/Cargo.toml"

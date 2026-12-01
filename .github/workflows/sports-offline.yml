@@ -1,0 +1,25 @@
+name: Offline NBA packet verification
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['research/outcomes/sports/data/**','research/outcomes/rust/src/sports_strategy_tests.rs','.github/workflows/sports-offline.yml']
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Verify source hashes and test sports risk math
+        run: |
+          rustc --edition=2021 --test research/outcomes/rust/src/strategy.rs -o "$RUNNER_TEMP/test-risk"
+          "$RUNNER_TEMP/test-risk"
+          python3 -B research/outcomes/sports/test_opportunities.py
+          cd research/outcomes/sports/data
+          sha256sum -c SHA256SUMS
+          unzip -q nba-pregame-20261201.zip -d "$RUNNER_TEMP/tapes"
+          for id in 52516 52569 52585; do
+            (cd "$RUNNER_TEMP/tapes/$id" && sha256sum -c SHA256SUMS)
+            python3 ../exposure.py "$RUNNER_TEMP/tapes/$id" | jq -c . | sed "s/^/EXPOSURE $id /"
+          done

@@ -1,0 +1,34 @@
+name: Outcome mirrored trades diagnostic
+on:
+  push:
+    branches: [outcome-market-research]
+    paths: ['research/outcomes/rust/src/bin/dual_probe.rs','.github/workflows/outcome-dual.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: official-outcome-tape
+          path: ${{ runner.temp }}/original
+          run-id: 46726098084
+          github-token: ${{ github.token }}
+      - name: Observe both public trade subscriptions for the same contract
+        working-directory: research/outcomes/rust
+        run: |
+          cp "$RUNNER_TEMP/original/Cargo.lock" Cargo.lock
+          coin_id=$(jq -r .outcomeId "$RUNNER_TEMP/original/manifest.json")
+          cargo run --release --locked --bin dual_probe -- "$coin_id" 90 "$RUNNER_TEMP/dual"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dual-diagnostic
+          path: ${{ runner.temp }}/dual
+          retention-days: 30

@@ -83,7 +83,7 @@ fn shock_tilt_equals_virtual_inventory_at_fixed_clip() {
 /// executable book. These predetermined paths falsify unconditional sports-policy dominance.
 #[test]
 fn same_initial_quotes_do_not_determine_which_policy_profits() {
-    let cfg = Config::default();
+    let cfg = Config { tick: 0.00001, maker_fee: 0.0008, taker_fee: 0.0014, ..Config::default() };
     let book = Book { bid: 0.499, ask: 0.501, bid_size: 500.0, ask_size: 500.0 };
     let portfolio = Account { cash: 9900.0, yes: 100.0, no: 100.0 };
     let plain = quotes(Mode::RiskAdjusted, book, portfolio, &cfg).bid.unwrap();
@@ -97,9 +97,9 @@ fn same_initial_quotes_do_not_determine_which_policy_profits() {
         } else { 0.0 }
     };
     for (print, next_bid, expected_plain, expected_sports) in [
-        (0.476, 0.499, 0.45075, 0.0),
-        (0.476, 0.45, -1.9919, 0.0),
-        (0.29, 0.30, -9.4694, -8.2682),
+        (0.476, 0.499, 0.478036, 0.0),
+        (0.476, 0.45, -1.968534, 0.0),
+        (0.29, 0.30, -9.458034, -8.2685832),
     ] {
         assert!((incremental_cash(plain, print, next_bid) - expected_plain).abs() < 1e-9);
         assert!((incremental_cash(sports, print, next_bid) - expected_sports).abs() < 1e-9);
@@ -139,7 +139,7 @@ fn nba_discovery_snapshot_notional_admission_is_distinct_from_a_fill() {
         for (mode, shock, expected) in [(Mode::RiskAdjusted, 0.0, 32),
                                           (Mode::Sports, 1.1_f64.ln(), 32),
                                           (Mode::Sports, 2_f64.ln(), 29)] {
-            let cfg = Config { sports_shock: shock, ..Config::default() };
+            let cfg = Config { sports_shock: shock, tick: 0.00001, maker_fee: 0.0008, taker_fee: 0.0014, ..Config::default() };
             let count: usize = levels.iter().map(|&(bid,ask)| {
                 let q = quotes(mode, Book {bid, ask, bid_size, ask_size}, a, &cfg);
                 q.bid.is_some() as usize + q.ask.is_some() as usize

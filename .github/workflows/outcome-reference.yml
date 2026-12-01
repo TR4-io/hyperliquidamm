@@ -1,0 +1,30 @@
+name: Historical BTC outcome forecast diagnostic
+on:
+  push:
+    branches: [outcome-market-research]
+    paths: ['research/outcomes/calibration/btc_reference.py', '.github/workflows/outcome-reference.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: outcome-evidence
+          path: ${{ runner.temp }}/initial-evidence
+          run-id: 46725916449
+          github-token: ${{ github.token }}
+      - run: |
+          python3 -B research/outcomes/calibration/test_btc_reference.py
+          python3 -B research/outcomes/calibration/btc_reference.py --settlements "$RUNNER_TEMP/initial-evidence/calibration" --out "$RUNNER_TEMP/outcome-btc-reference"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outcome-btc-reference
+          path: ${{ runner.temp }}/outcome-btc-reference
+          retention-days: 30

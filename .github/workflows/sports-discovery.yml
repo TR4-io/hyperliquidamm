@@ -1,0 +1,23 @@
+name: Sports market discovery
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['research/outcomes/sports/screen.py','.github/workflows/sports-discovery.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inventory official contracts, template rules and displayed liquidity
+        run: python3 research/outcomes/sports/screen.py "$RUNNER_TEMP/sports"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: official-sports-screen
+          path: ${{ runner.temp }}/sports
+          retention-days: 30

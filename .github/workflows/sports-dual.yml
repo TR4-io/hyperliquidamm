@@ -1,0 +1,51 @@
+name: Verify NBA trade feed coverage
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['.github/workflows/sports-dual.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the original three predeclared tapes
+        uses: actions/download-artifact@v4
+        with:
+          name: nba-public-tapes
+          path: ${{ runner.temp }}/original
+          run-id: 46729706942
+          github-token: ${{ github.token }}
+      - name: Validate source coverage and observe both sides
+        working-directory: research/outcomes/rust
+        run: |
+          mkdir -p "$RUNNER_TEMP/diagnostic"
+          cp "$RUNNER_TEMP/original/52516/Cargo.lock" Cargo.lock
+          cargo build --release --locked --bin audit_capture --bin dual_probe
+          pids=()
+          for id in 52516 52569 52585; do
+            source_dir="$RUNNER_TEMP/original/$id"
+            (cd "$source_dir" && sha256sum -c SHA256SUMS)
+            cmp "$source_dir/Cargo.lock" Cargo.lock
+            test "$id" = "$(jq -r .outcomeId "$source_dir/manifest.json")"
+            ./target/release/audit_capture "$source_dir" | tee "$RUNNER_TEMP/diagnostic/$id-audit.json"
+            ./target/release/dual_probe "$id" 90 "$RUNNER_TEMP/diagnostic/$id" > "$RUNNER_TEMP/$id-dual.log" 2>&1 &
+            pids+=($!)
+          done
+          status=0
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          for id in 52516 52569 52585; do
+            cat "$RUNNER_TEMP/$id-dual.log"
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nba-coverage-diagnostic
+          path: ${{ runner.temp }}/diagnostic
+          retention-days: 30

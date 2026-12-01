@@ -1,0 +1,65 @@
+name: Preserve reproducible sports paper packet
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['.github/workflows/sports-packet.yml']
+permissions: {contents: read, actions: read}
+jobs:
+  packet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build and run the independent sports fixtures
+        working-directory: research/outcomes/rust
+        run: |
+          unzip -p ../data/btc-daily-54188-20261201.zip Cargo.lock > Cargo.lock
+          cargo test --release --locked
+          cargo build --release --locked --bin replay
+          python3 -B ../sports/test_opportunities.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: nba-public-tapes
+          path: ${{ runner.temp }}/source
+          run-id: 46729706942
+          github-token: ${{ github.token }}
+      - name: Strip participant identifiers and verify identical account outputs
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import base64,hashlib,json,pathlib,sys,zipfile
+          tmp=pathlib.Path(sys.argv[1]); root=tmp/"portable"
+          for d in sorted((tmp/"source").iterdir()):
+              out=root/d.name;out.mkdir(parents=True)
+              for n in ["manifest.json","outcomeMeta.json","outcomeTemplates.json","Cargo.lock"]:
+                  (out/n).write_bytes((d/n).read_bytes())
+              rows=[]
+              for l in (d/"events.jsonl").read_text().splitlines():
+                  r=json.loads(l)
+                  if r["channel"]=="trades":
+                      r["data"]=[{k:t[k] for k in ["coin","time","px","sz","side","tid"]} for t in r["data"]]
+                  rows.append(json.dumps(r,separators=(",",":")))
+              (out/"events.jsonl").write_text("\n".join(rows)+"\n")
+              (out/"original-digests.txt").write_bytes((d/"SHA256SUMS").read_bytes())
+              (out/"SHA256SUMS").write_text("".join(hashlib.sha256(f.read_bytes()).hexdigest()+"  "+f.name+"\n" for f in sorted(out.iterdir())))
+          with zipfile.ZipFile(tmp/"nba.zip","w",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              for f in sorted(root.rglob("*")):
+                  if f.is_file():z.write(f,f.relative_to(root))
+          PY
+          b=research/outcomes/rust/target/release/replay
+          python3 research/outcomes/sports/study.py "$RUNNER_TEMP/source" "$b" "$RUNNER_TEMP/before" >/dev/null
+          python3 research/outcomes/sports/study.py "$RUNNER_TEMP/portable" "$b" "$RUNNER_TEMP/after" >/dev/null
+          diff -qr "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+          python3 research/outcomes/sports/paired.py "$RUNNER_TEMP/after/summary.json"
+          python3 - "$RUNNER_TEMP/nba.zip" <<'PY'
+          import base64,hashlib,pathlib,sys
+          b=pathlib.Path(sys.argv[1]).read_bytes()
+          print("PACKET_DIGEST",len(b),hashlib.sha256(b).hexdigest())
+          s=base64.b64encode(b).decode()
+          for i in range(0,len(s),4000): print("PUBLIC_PACKET",i,s[i:i+4000])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-nba
+          path: ${{ runner.temp }}/nba.zip
+          retention-days: 30

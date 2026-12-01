@@ -1,5 +1,7 @@
 #![recursion_limit="512"]
 //! Offline replay of one primary HIP-4 outcome coin. All amounts are payout-collateral units.
+#[path = "../sports_replay.rs"]
+mod sports_replay;
 #[path = "../strategy.rs"]
 mod strategy;
 
@@ -354,8 +356,19 @@ fn scheduled_end(events:&str,coin:&str)->Result<i64>{
     Ok(start+sec*1000)
 }
 fn run()->Result<()>{
-    let args:Vec<_>=env::args().skip(1).collect();
-    if !(3..=9).contains(&args.len()){return Err("usage: replay EVENTS.jsonl PRIMARY_COIN EXPIRY_MS [DELAY_MS [MAKER_BPS [TAKER_BPS [MIN_NOTIONAL [TRADE_SIZE_FACTOR [CLIP_SHARES]]]]]]".into())}
+    let raw:Vec<_>=env::args().skip(1).collect();
+    let sports=if raw.first().is_some_and(|s|s=="sports") {
+        if !(2..=9).contains(&raw.len()){return Err("usage: replay sports EVENTS.jsonl [DELAY_MS [MAKER_BPS [TAKER_BPS [MIN_NOTIONAL [SIZE_FACTOR [CLIP_SHARES [ODDS_SHOCK_MULT]]]]]]]".into())}
+        Some(sports_replay::from_capture(&raw[1])?)
+    } else {None};
+    let (args,shock_multiple)=if let Some(game)=sports.as_ref(){
+        let mut parsed=vec![raw[1].clone(),game.coin.clone(),game.deadline.to_string()];
+        parsed.extend(raw[2..raw.len().min(8)].iter().cloned());
+        let shock:f64=raw.get(8).map(String::as_str).unwrap_or("1.10").parse().map_err(|_|"invalid odds shock multiple")?;
+        if !shock.is_finite()||!(1.0..=100.0).contains(&shock){return Err("invalid odds shock multiple".into())}
+        (parsed,shock)
+    }else{(raw,1.10)};
+    if !(3..=9).contains(&args.len()){return Err("usage: replay EVENTS.jsonl PRIMARY_COIN EXPIRY_MS [DELAY_MS [MAKER_BPS [TAKER_BPS [MIN_NOTIONAL [TRADE_SIZE_FACTOR [CLIP_SHARES]]]]]]; use replay sports for scheduled sports".into())}
     let expiry:i64=args[2].parse().map_err(|_|"invalid expiry")?;
     let delay:i64=args.get(3).map(String::as_str).unwrap_or("500").parse().map_err(|_|"invalid delay")?;
     let fee=|i:usize,base:&str|->Result<f64>{let n:f64=args.get(i).map(String::as_str).unwrap_or(base).parse().map_err(|_|"invalid fee")?;
@@ -367,15 +380,26 @@ fn run()->Result<()>{
     };
     let minimum=param(6,"10",0.0)?;
     let factor=param(7,"1",1.0)?;
-    let cfg=Config{clip:param(8,"50",1.0)?,min_notional:minimum,maker_fee:fee(4,"4")?,taker_fee:fee(5,"7")?,..Config::default()};
+    let cfg=Config{clip:param(8,"50",1.0)?,min_notional:minimum,sports_shock:shock_multiple.ln(),tick:if sports.is_some(){0.00001}else{Config::default().tick},maker_fee:fee(4,if sports.is_some(){"8"}else{"4"})?,taker_fee:fee(5,if sports.is_some(){"14"}else{"7"})?,..Config::default()};
     if !cfg.valid(){return Err("invalid clip/config".into())}
-    let end=scheduled_end(&args[0],&args[1])?.min(expiry);
+    let end=scheduled_end(&args[0],&args[1])?.min(sports.as_ref().map_or(expiry,|game|game.cutoff));
     let execute=|mode,allocation,tape:&Tape| {
         let mut sim=Sim::new(mode,&cfg,delay,allocation,expiry);
         sim.planned_end=Some(end);sim.min_notional=minimum;sim.size_factor=factor;sim.run(tape)
     };
     let tape=read_tape(&args[0],&args[1],end)?;
-    let report=json!({"coin":args[1],"expiryMs":expiry,"firstBookReceivedMs":tape.start,"endReceivedMs":tape.end,
+    if let Some(g)=sports.as_ref(){
+        if tape.start<g.capture_start || tape.start<g.metadata_ms {return Err("book predates capture or metadata observation".into())}
+        for event in &tape.events{if let Event::Book(book)=event{
+            if let Some(top)=book.top(){
+                for px in [top.bid,top.ask] {
+                    let n=px/cfg.tick;
+                    if (n-n.round()).abs()>1e-7{return Err("sports touch not representable at the frozen research grid".into())}
+                }
+            }
+        }}
+    }
+    let mut report=json!({"coin":args[1],"expiryMs":expiry,"firstBookReceivedMs":tape.start,"endReceivedMs":tape.end,
         "preExpiryBooks":tape.books,"preExpiryUniqueTrades":tape.trades,"duplicateTrades":tape.duplicates,
         "excludedAtOrAfterCutoff":tape.outside,"predeterminedEndMs":end,"maxReceiptBookGapMs":tape.max_book_gap,
         "assumptions":{"initialPayoutCollateral":WEALTH,"initialPairedClaimsPerActivePolicy":100,
@@ -386,6 +410,25 @@ fn run()->Result<()>{
         "riskAdjusted":execute(Mode::RiskAdjusted,100.0,&tape),
         "touch":execute(Mode::Touch,100.0,&tape),
         "cash":execute(Mode::Cash,0.0,&tape)});
+    if let Some(g)=sports {
+        report["sports"]=g.details;
+        report["sports"]["scheduledStartMs"]=json!(g.kickoff);
+        report["sports"]["pregameCutoffMs"]=json!(g.cutoff);
+        report["sports"]["resolutionDeadlineMs"]=json!(g.deadline);
+        report["sports"]["oddsShockMultiple"]=json!(shock_multiple);
+        report["sportsShock"]=execute(Mode::Sports,100.0,&tape);
+        for name in ["sportsShock","riskAdjusted","touch","cash"]{
+            let row=&mut report[name];
+            let cash=row["endingCash"].as_f64().ok_or("missing account cash")?;
+            let yes=row["unliquidatedYes"].as_f64().ok_or("missing primary inventory")?;
+            let no=row["unliquidatedNo"].as_f64().ok_or("missing complementary inventory")?;
+            let wealth=|f:f64|cash+(yes*f+no*(1.0-f))*(1.0-cfg.taker_fee);
+            row["conditionalTerminalWealthIfCarried"]=json!({
+                "sideZeroWins":wealth(1.0),"halfSettlement":wealth(0.5),"sideOneWins":wealth(0.0),
+                "feeRateOnPayoutScenario":cfg.taker_fee,"realizedSettlementObserved":false
+            });
+        }
+    }
     println!("{}",serde_json::to_string_pretty(&report).unwrap());
     Ok(())
 }

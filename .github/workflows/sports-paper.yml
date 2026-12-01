@@ -1,0 +1,46 @@
+name: Sports paper research
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['.github/workflows/sports-paper.yml','research/outcomes/sports/study.py','research/outcomes/rust/src/sports_replay.rs','research/outcomes/rust/src/strategy.rs']
+permissions: {contents: read, actions: read}
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Compile and run Rust paper tests
+        working-directory: research/outcomes/rust
+        run: |
+          unzip -p ../data/btc-daily-54188-20261201.zip Cargo.lock > Cargo.lock
+          cargo test --locked --release
+          cargo build --release --locked --bins
+      - name: Wait for three frozen public tapes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(seq 1 65); do
+            s=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46729706942" --jq '.conclusion // "waiting"')
+            if [[ "$s" == success ]]; then exit 0; fi
+            if [[ "$s" != waiting ]]; then exit 1; fi
+            sleep 5
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: nba-public-tapes
+          path: ${{ runner.temp }}/tapes
+          run-id: 46729706942
+          github-token: ${{ github.token }}
+      - name: Verify and replay per event
+        run: |
+          python3 -B research/outcomes/sports/test_discover.py
+          python3 research/outcomes/sports/study.py "$RUNNER_TEMP/tapes" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nba-paper-results
+          path: ${{ runner.temp }}/report
+          retention-days: 30

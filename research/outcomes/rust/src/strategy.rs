@@ -91,7 +91,7 @@ pub struct Order { pub price: f64, pub size: f64 }
 pub struct Quotes { pub bid: Option<Order>, pub ask: Option<Order> }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { RiskAdjusted, Touch, Cash }
+pub enum Mode { RiskAdjusted, Sports, Touch, Cash }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -101,6 +101,8 @@ pub struct Config {
     pub min_notional: f64,
     pub inventory_limit: f64,
     pub gamma: f64,
+    /// Predeclared absolute log-odds shock for Mode::Sports only.
+    pub sports_shock: f64,
     pub buffer: f64,
     pub maker_fee: f64,
     pub taker_fee: f64,
@@ -109,7 +111,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self { tick: 0.001, lot: 1.0, clip: 50.0, min_notional: 10.0, inventory_limit: 100.0,
-               gamma: 0.001, buffer: 0.005, maker_fee: 0.001, taker_fee: 0.003 }
+               gamma: 0.001, sports_shock: 1.10_f64.ln(), buffer: 0.005, maker_fee: 0.001, taker_fee: 0.003 }
     }
 }
 
@@ -145,10 +147,28 @@ fn reservation(p: f64, net: f64, delta: f64, gamma: f64) -> f64 {
     (softplus(odds) - softplus(odds-step)) / step
 }
 
+/// Move odds p/(1-p) by a factor exp(shift). This is a stress allowance for a
+/// pregame price jump, not an estimate of win probability from team information.
+fn shocked_probability(p: f64, shift: f64) -> f64 {
+    if shift == 0.0 { return p; }
+    let log_odds = p.ln() - (-p).ln_1p() + shift;
+    if log_odds >= 0.0 {
+        1.0 / (1.0 + (-log_odds).exp())
+    } else {
+        let odds = log_odds.exp();
+        odds / (1.0 + odds)
+    }
+}
+
 /// Consume a decision-time primary book and *available* account balance.
 /// The caller reconciles/cancels outstanding orders first and enforces expiry, freshness and halt.
 pub fn quotes(mode: Mode, book: Book, account: Account, config: &Config) -> Quotes {
     if mode == Mode::Cash || !book.valid() || !account.valid() || !config.valid() {
+        return Quotes::default();
+    }
+    // Event-state eligibility, kickoff cutoff and delayed cancellation are enforced
+    // by the sports replay before calling the quote policy.
+    if mode == Mode::Sports && (!config.sports_shock.is_finite() || config.sports_shock < 0.0) {
         return Quotes::default();
     }
     let net = account.yes - account.no;
@@ -165,10 +185,14 @@ pub fn quotes(mode: Mode, book: Book, account: Account, config: &Config) -> Quot
         if !buy { size = size.min((account.yes / config.lot).floor() * config.lot); }
         if size < config.lot { return None; }
         if !(config.gamma * size).is_finite() || !(config.gamma * net).is_finite() { return None; }
+        let fair = if mode == Mode::Sports {
+            let shift = if buy { -config.sports_shock } else { config.sports_shock };
+            shocked_probability(p, shift)
+        } else { p };
         let raw = match (mode, buy) {
-            (Mode::RiskAdjusted,true) => ((reservation(p,net,size,config.gamma) - config.buffer)
+            (Mode::RiskAdjusted | Mode::Sports,true) => ((reservation(fair,net,size,config.gamma) - config.buffer)
                                           / (1.0 + config.maker_fee)).min(book.bid),
-            (Mode::RiskAdjusted,false) => ((reservation(p,net,-size,config.gamma) + config.buffer)
+            (Mode::RiskAdjusted | Mode::Sports,false) => ((reservation(fair,net,-size,config.gamma) + config.buffer)
                                           / (1.0 - config.maker_fee)).max(book.ask),
             (_,true) => book.bid,
             (_,false) => book.ask,
@@ -266,3 +290,11 @@ mod strategy_tests {
         assert!(quotes(Mode::Cash,book(),funded(),&cfg).ask.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "strategy_properties.rs"]
+mod scenario_bounds;
+
+#[cfg(test)]
+#[path = "sports_strategy_tests.rs"]
+mod sports_strategy_tests;

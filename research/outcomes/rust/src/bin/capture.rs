@@ -32,6 +32,9 @@ fn official_template(templates: &Value) -> Result<&Value> {
     if matches.next().is_some() || spec["description"].as_str().is_none_or(|s| s.is_empty()) {
         return Err("Missing or ambiguous sports resolution terms".into());
     }
+    if spec.pointer("/role/standaloneOutcome/sideNames").and_then(Value::as_array).map(Vec::len) != Some(2) {
+        return Err("Expected standalone sports template with two side names".into());
+    }
     Ok(spec)
 }
 
@@ -71,12 +74,20 @@ fn sports_spec(item: &Value, template: &Value) -> Result<Value> {
     if teams[0] == teams[1] || names[0] == names[1] {return Err("Indistinguishable participants".into());}
     let sides = item["sideSpecs"].as_array().ok_or("Missing sports sides")?;
     if sides.len() != 2 {return Err("Expected two sports sides".into());}
+    let role = template.pointer("/role/standaloneOutcome/sideNames").and_then(Value::as_array).ok_or("Unverified standalone role")?;
+    if role.len() != 2 {return Err("Expected two official role side names".into());}
+    let map = |label: &str| -> Result<usize> {
+        let raw = label.strip_prefix("template:").unwrap_or(label);
+        let a = raw == "{shortNameA}" || raw == "{participantA}" || raw == names[0] || raw == teams[0];
+        let b = raw == "{shortNameB}" || raw == "{participantB}" || raw == names[1] || raw == teams[1];
+        match (a,b) {(true,false) => Ok(0), (false,true) => Ok(1), _ => Err("Unverified sports side mapping".into())}
+    };
     let mut which = [0usize; 2];
     for (i,side) in sides.iter().enumerate() {
-        let raw = side["name"].as_str().ok_or("Missing sports side label")?;
-        let a = raw == "template:{shortNameA}" || raw == "template:{participantA}" || raw == names[0] || raw == teams[0];
-        let b = raw == "template:{shortNameB}" || raw == "template:{participantB}" || raw == names[1] || raw == teams[1];
-        which[i] = match (a,b) {(true,false) => 0, (false,true) => 1, _ => return Err("Unverified sports side mapping".into())};
+        which[i]=map(side["name"].as_str().ok_or("Missing sports side label")?)?;
+        if which[i]!=map(role[i].as_str().ok_or("Invalid template side label")?)? {
+            return Err("Outcome side disagrees with official template role".into());
+        }
     }
     if which[0] == which[1] {return Err("Duplicate mapped sports side".into());}
     let start = utc_ms(get("scheduledStart")?)?;
@@ -230,11 +241,13 @@ mod sports_tests {
             "description":"competition:NBA|contestType:Match|countedPlay:the full game including overtime|officialSource:nba.com|participantA:Atlanta Hawks|participantB:Philadelphia 76ers|resolutionDeadline:20270305-0000|scheduledStart:20261205-0000|season:2026/27|shortNameA:ATL|shortNameB:PHI|sport:Basketball|stage:Regular Season",
             "sideSpecs":[{"name":"template:{shortNameA}"},{"name":"template:{shortNameB}"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"})
     }
-    fn rule()->Value{json!({"id":"sportsContestWinner","description":"Synthetic template terms for selector tests"})}
+    fn rule()->Value{json!({"id":"sportsContestWinner","role":{"standaloneOutcome":{"sideNames":["{shortNameA}","{shortNameB}"]}},"description":"Synthetic terms; sideNames follow observed official role."})}
     #[test] fn selects_earliest_then_id_and_preserves_orientation(){
         let mut flipped=item(8);flipped["sideSpecs"].as_array_mut().unwrap().reverse();
         let m=json!({"outcomes":[item(9),flipped],"questions":[]});
-        let (c,s)=select_sports(&m,&rule(),None,0,600).unwrap();
+        assert!(select_sports(&m,&rule(),Some(8),0,600).is_err());
+        let mut role=rule();role["role"]["standaloneOutcome"]["sideNames"].as_array_mut().unwrap().reverse();
+        let (c,s)=select_sports(&m,&role,None,0,600).unwrap();
         assert_eq!(c["outcome"],8);assert_eq!(s["side0Participant"],"Philadelphia 76ers");assert_eq!(s["side1Label"],"ATL");
         assert_eq!(s["quoteCutoffMs"],utc_ms("20261205-0000").unwrap());
         assert_ne!(s["quoteCutoffMs"],s["resolutionDeadlineMs"]);

@@ -52,6 +52,23 @@ jobs:
           mkdir -p "$RUNNER_TEMP/evaluation"
           research/outcomes/rust/target/release/audit_capture "$RUNNER_TEMP/tape" | tee "$RUNNER_TEMP/evaluation/audit.json"
           python3 research/outcomes/study.py "$RUNNER_TEMP/tape" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/evaluation"
+      - name: Verify portable packet reproduces all five results
+        run: |
+          python3 research/outcomes/pack_tape.py "$RUNNER_TEMP/tape" "$RUNNER_TEMP/evaluation/paper-tape.zip"
+          unzip -q "$RUNNER_TEMP/evaluation/paper-tape.zip" -d "$RUNNER_TEMP/portable"
+          python3 research/outcomes/study.py "$RUNNER_TEMP/portable" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/recheck" > /dev/null
+          for name in primary delay_1s larger_trade_required cost_stress combined_stress study; do
+            cmp "$RUNNER_TEMP/evaluation/$name.json" "$RUNNER_TEMP/recheck/$name.json"
+          done
+          python3 - "$RUNNER_TEMP/evaluation/paper-tape.zip" <<'PY'
+          import base64,hashlib,pathlib,sys
+          b=pathlib.Path(sys.argv[1]).read_bytes()
+          print("PACKET_DIGEST",len(b),hashlib.sha256(b).hexdigest())
+          if len(b)<=2_000_000:
+              s=base64.b64encode(b).decode()
+              for i in range(0,len(s),4000):
+                  print("PUBLIC_PACKET",i,s[i:i+4000])
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: evaluation

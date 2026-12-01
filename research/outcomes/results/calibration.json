@@ -1,0 +1,145 @@
+{
+  "referenceRun": 46726699119,
+  "referenceCommit": "b60b9981ad17e50f9a893643463a93793f2f4467",
+  "initialRun": 46725916449,
+  "initialCommit": "0df8eb3a6386112444aa188fbc19e081bddb4ad0",
+  "candidateIds": [
+    64,
+    95
+  ],
+  "retrievedUtcDate": "2026-12-01",
+  "score": {
+    "network": "mainnet",
+    "settlementSourceRun": 46725916449,
+    "counts": {
+      "different_contract": 25,
+      "scored": 7
+    },
+    "outcomesYes": 4,
+    "outcomesNo": 3,
+    "minorityCount": 3,
+    "brier": 0.07756116483762195,
+    "fixedHalfBrier": 0.25
+  },
+  "observations": [
+    {
+      "outcome": 65,
+      "expiryUtc": "2026-05-20T06:00:00+00:00",
+      "cutoffMs": 1779253200000,
+      "target": 76886,
+      "yesPayoff": 1,
+      "status": "scored",
+      "pYes": 0.2999508142557164,
+      "btcCloseProxy": 76749,
+      "hourlySigma": 0.003411101734963042,
+      "lastCandleEndMs": 1779253199999,
+      "returnCount": 48,
+      "brier": 0.49006886246123454
+    },
+    {
+      "outcome": 70,
+      "expiryUtc": "2026-05-21T06:00:00+00:00",
+      "cutoffMs": 1779339600000,
+      "target": 77169,
+      "yesPayoff": 1,
+      "status": "scored",
+      "pYes": 0.9999852972483947,
+      "btcCloseProxy": 78010,
+      "hourlySigma": 0.0025935330255629275,
+      "lastCandleEndMs": 1779339599999,
+      "returnCount": 48,
+      "brier": 2.1617090476747791e-10
+    },
+    {
+      "outcome": 75,
+      "expiryUtc": "2026-05-22T06:00:00+00:00",
+      "cutoffMs": 1779426000000,
+      "target": 77793,
+      "yesPayoff": 0,
+      "status": "scored",
+      "pYes": 0.227083374098581,
+      "btcCloseProxy": 77620,
+      "hourlySigma": 0.002980371894516227,
+      "lastCandleEndMs": 1779425999999,
+      "returnCount": 48,
+      "brier": 0.051566858791996094
+    },
+    {
+      "outcome": 80,
+      "expiryUtc": "2026-05-23T06:00:00+00:00",
+      "cutoffMs": 1779512400000,
+      "target": 77451,
+      "yesPayoff": 0,
+      "status": "scored",
+      "pYes": 9.801667060503054e-18,
+      "btcCloseProxy": 75494,
+      "hourlySigma": 0.003012767455378288,
+      "lastCandleEndMs": 1779512399999,
+      "returnCount": 48,
+      "brier": 9.607267716495058e-35
+    },
+    {
+      "outcome": 85,
+      "expiryUtc": "2026-05-24T06:00:00+00:00",
+      "cutoffMs": 1779598800000,
+      "target": 74560,
+      "yesPayoff": 1,
+      "status": "scored",
+      "pYes": 0.9999999999997219,
+      "btcCloseProxy": 76737,
+      "hourlySigma": 0.00399009527760721,
+      "lastCandleEndMs": 1779598799999,
+      "returnCount": 48,
+      "brier": 7.734565471538249e-26
+    },
+    {
+      "outcome": 90,
+      "expiryUtc": "2026-05-25T06:00:00+00:00",
+      "cutoffMs": 1779685200000,
+      "target": 76772,
+      "yesPayoff": 1,
+      "status": "scored",
+      "pYes": 0.9640853471207741,
+      "btcCloseProxy": 77346,
+      "hourlySigma": 0.004133061648952007,
+      "lastCandleEndMs": 1779685199999,
+      "returnCount": 48,
+      "brier": 0.0012898622914352897
+    },
+    {
+      "outcome": 95,
+      "expiryUtc": "2026-05-26T06:00:00+00:00",
+      "cutoffMs": 1779771600000,
+      "target": 77363,
+      "yesPayoff": 0,
+      "status": "scored",
+      "pYes": 0.0016031539279891746,
+      "btcCloseProxy": 76716,
+      "hourlySigma": 0.0028509454476565188,
+      "lastCandleEndMs": 1779771599999,
+      "returnCount": 48,
+      "brier": 0.0000025701025168271196
+    }
+  ],
+  "artifactDigests": [
+    {
+      "id": 15529852161,
+      "name": "outcome-evidence",
+      "bytes": 28789,
+      "sha256": "3c2ef23518d5a546c1e88589dff26f4dbc85423ec6e16e35836f4db5f23c6237",
+      "expiresAt": "2026-12-31T19:26:10Z"
+    },
+    {
+      "id": 15530646445,
+      "name": "outcome-btc-reference",
+      "bytes": 15095,
+      "sha256": "afda4d07976292e773e0ea4dd2620876f8a8dbdb5e63268e35b7d038528fa669",
+      "expiresAt": "2026-12-31T19:28:44Z"
+    }
+  ],
+  "directOutcomeCandleCounts": {
+    "eligible": 7,
+    "requestHttp500": 7,
+    "scored": 0
+  }
+}

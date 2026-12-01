@@ -1,0 +1,37 @@
+name: Outcome research evidence
+on:
+  push:
+    branches: [outcome-market-research]
+    paths:
+      - research/outcomes/calibration/**
+      - .github/workflows/outcome-evidence.yml
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B research/outcomes/calibration/test_score.py
+      - name: Check current official market universe
+        run: |
+          mkdir -p "$RUNNER_TEMP/outcome-evidence"
+          curl --fail-with-body -sS --retry 2 --max-time 20 https://api.hyperliquid.xyz/info -H 'Content-Type: application/json' --data '{"type":"outcomeMeta"}' > "$RUNNER_TEMP/outcome-evidence/active.json"
+          python3 - "$RUNNER_TEMP/outcome-evidence/active.json" <<'PY'
+          import json,sys
+          x=json.load(open(sys.argv[1]))
+          rows=x["outcomes"]
+          print("Market count",len(rows))
+          for row in rows[:10]: print("Venue metadata",json.dumps(row)[:1400])
+          PY
+      - name: Evaluate fixed historical discovery frame
+        run: python3 -B research/outcomes/calibration/score.py --ids "$(seq -s, 64 95)" --out "$RUNNER_TEMP/outcome-evidence/calibration"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: outcome-evidence
+          path: ${{ runner.temp }}/outcome-evidence
+          retention-days: 30

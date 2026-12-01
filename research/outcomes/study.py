@@ -47,7 +47,7 @@ def main():
         row = json.loads(reply.stdout)
         (args.output / (name + ".json")).write_text(json.dumps(row, indent=2) + "\n")
         reports[name] = {mode: {field: row[mode].get(field) for field in
-            ("decisions","fillsBuy","fillsSell","netPnl","conditionalNetPnl","flat","drawdownHalt","ambiguousLateThroughs","markouts30sObserved")}
+            ("decisions","fillsBuy","fillsSell","netPnl","conditionalLastFrameNetPnl","flat","drawdownHalt","ambiguousLateThroughs","markouts30sObserved","quoteActivity")}
             for mode in ("riskAdjusted","touch","cash")}
     result = {"instrument": coin, "contract": market, "expiryMs": expiry_ms,
               "quoteToken": market.get("quoteToken"), "coverage": manifest["coverage"],

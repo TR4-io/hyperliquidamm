@@ -139,7 +139,13 @@ fn read_tape(path:&str,coin:&str,expiry:i64)->Result<Tape>{
 struct Live{order:Order,active:i64}
 struct Pending{at:i64,quotes:Quotes}
 struct Mark{time:i64,buy:bool,price:f64,qty:f64}
+#[derive(Default)]
+struct Activity{
+    submitted:[u64;2],activated:[u64;2],retired_unfilled:[u64;2],
+    live_prints:[u64;2],eligible_prints:[u64;2],strict_through:[u64;2],too_small:[u64;2],at_quote:[u64;2],
+}
 struct Sim<'a>{
+    activity:Activity,
     planned_end:Option<i64>,cfg:&'a Config, mode:Mode,delay:i64,allocation:f64,expiry:i64,account:Account,
     bid:Option<Live>,ask:Option<Live>,pending:Option<Pending>,next:i64,
     buys:u64,sells:u64,maker_cost:f64,taker_cost:f64,peak:f64,max_dd:f64,halt:bool,
@@ -150,7 +156,7 @@ struct Sim<'a>{
 
 impl<'a> Sim<'a>{
     fn new(mode:Mode,cfg:&'a Config,delay:i64,allocation:f64,expiry:i64)->Self{
-        Self{planned_end:None,cfg,mode,delay,allocation,expiry,account:Account{cash:WEALTH,yes:0.0,no:0.0},
+        Self{activity:Activity::default(),planned_end:None,cfg,mode,delay,allocation,expiry,account:Account{cash:WEALTH,yes:0.0,no:0.0},
             bid:None,ask:None,pending:None,next:0,buys:0,sells:0,maker_cost:0.0,taker_cost:0.0,
             peak:WEALTH,max_dd:0.0,halt:false,mark_queue:VecDeque::new(),marked:0,markout:0.0,
             turnover:0.0,decisions:0,unsafe_marks:0,last_consuming_trade:None,rejected:0,split:false,stop_at:None,unpriced_halt:false,last_close_book:None,min_notional:10.0,size_factor:1.0,late_candidates:0,ambiguous:0,stale_throughs:0,retired:vec![],retired_at:None,fill_mid_edge:0.0,marked_fees:0.0}
@@ -183,6 +189,8 @@ impl<'a> Sim<'a>{
     }
     fn retire(&mut self,at:i64){
         let b=self.bid.take();let a=self.ask.take();
+        self.activity.retired_unfilled[0]+=u64::from(b.is_some());
+        self.activity.retired_unfilled[1]+=u64::from(a.is_some());
         if b.is_some() || a.is_some(){self.retired.push((at,b,a));}
         self.retired_at=Some(at);
     }
@@ -200,12 +208,12 @@ impl<'a> Sim<'a>{
         }
         if let Some(o)=p.quotes.bid {
             if o.price*o.size>=self.min_notional && o.price<top.ask && self.account.yes-self.account.no+o.size<=self.cfg.inventory_limit+1e-9 && o.price*o.size*(1.0+self.cfg.maker_fee)<=self.account.cash+1e-9{
-                self.bid=Some(Live{order:o,active:activated})
+                self.activity.activated[0]+=1;self.bid=Some(Live{order:o,active:activated})
             }else{self.rejected+=1}
         }
         if let Some(o)=p.quotes.ask{
             if o.price*o.size>=self.min_notional && o.price>top.bid && self.account.no-self.account.yes+o.size<=self.cfg.inventory_limit+1e-9 && o.size<=self.account.yes+1e-9{
-                self.ask=Some(Live{order:o,active:activated})
+                self.activity.activated[1]+=1;self.ask=Some(Live{order:o,active:activated})
             }else{self.rejected+=1}
         }
     }
@@ -232,6 +240,8 @@ impl<'a> Sim<'a>{
         if now<self.next||self.pending.is_some() || now+self.delay>=self.expiry{return}
         if self.planned_end.is_some_and(|end|now+self.delay>=end-MAX_BOOK_AGE-self.delay){return}
         let qs=strategy::quotes(self.mode,d.top().unwrap(),self.account,self.cfg);
+        self.activity.submitted[0]+=u64::from(qs.bid.is_some());
+        self.activity.submitted[1]+=u64::from(qs.ask.is_some());
         self.pending=Some(Pending{at:now+self.delay,quotes:qs});self.next=now+REFRESH_MS;
         self.decisions+=1;
         self.activate(now,d);
@@ -256,6 +266,16 @@ impl<'a> Sim<'a>{
         let unusable=!d.fresh(r)||t.ts>r||t.ts<d.ts-MAX_BOOK_AGE;
         let slot=if t.buy{&mut self.ask}else{&mut self.bid};
         let Some(l)=slot.as_ref()else{return};
+        let i=usize::from(t.buy);
+        self.activity.live_prints[i]+=1;
+        if !unusable && t.ts>l.active{
+            self.activity.eligible_prints[i]+=1;
+            if t.px==l.order.price{self.activity.at_quote[i]+=1}
+            if if t.buy{t.px>l.order.price}else{t.px<l.order.price}{
+                self.activity.strict_through[i]+=1;
+                if t.sz<l.order.size*self.size_factor{self.activity.too_small[i]+=1;}
+            }
+        }
         if t.ts<=l.active || t.sz<l.order.size*self.size_factor || if t.buy{t.px<=l.order.price}else{t.px>=l.order.price}{return}
         if unusable{self.stale_throughs+=1;return}
         let o=slot.take().unwrap().order;
@@ -301,7 +321,19 @@ impl<'a> Sim<'a>{
         let drained=self.mode==Mode::Cash || self.last_close_book.is_some();
         let flat=closed.yes+closed.no<1e-8;
         if flat {self.max_dd=self.max_dd.max((self.peak-closed.cash)/self.peak);if self.max_dd>=0.10 {self.halt=true;}}
-        json!({"fillsBuy":self.buys,"fillsSell":self.sells,"decisions":self.decisions,"tradeNotional":self.turnover,
+        let side=|i:usize,fills:u64,live:bool|json!({
+            "decisionOpportunities":self.decisions,"submitted":self.activity.submitted[i],
+            "abstained":self.decisions-self.activity.submitted[i],"activated":self.activity.activated[i],
+            "submittedButNotActivated":self.activity.submitted[i]-self.activity.activated[i],
+            "retiredUnfilled":self.activity.retired_unfilled[i],"stillLiveAtLastFrame":live,
+            "oppositeAggressorPrintsWithLiveOrder":self.activity.live_prints[i],
+            "freshPrintsAfterActivation":self.activity.eligible_prints[i],
+            "priceAtQuote":self.activity.at_quote[i],
+            "strictlyThrough":self.activity.strict_through[i],
+            "strictlyThroughButTooSmall":self.activity.too_small[i],
+            "fills":fills
+        });
+        json!({"quoteActivity":{"bid":side(0,self.buys,self.bid.is_some()),"ask":side(1,self.sells,self.ask.is_some())},"fillsBuy":self.buys,"fillsSell":self.sells,"decisions":self.decisions,"tradeNotional":self.turnover,
             "beforeClose":pre,"endingCash":closed.cash,"unliquidatedYes":closed.yes,"unliquidatedNo":closed.no,
             "scheduledEndMs":self.planned_end,"postCancelBookObserved":drained,
             "conditionalLastFrameNetPnl":if conditional.yes+conditional.no<1e-8{Some(conditional.cash-WEALTH)}else{None},"ambiguousLateThroughs":self.ambiguous,"ambiguousStaleThroughs":self.stale_throughs,"netPnl":if self.planned_end.is_some() && drained && flat && self.ambiguous==0 && self.stale_throughs==0 && self.unsafe_marks==0{Some(closed.cash-WEALTH)}else{None},"flat":flat,"drawdownHalt":self.halt,
@@ -378,6 +410,9 @@ mod tests {
         sim.on_trade(1504,trade(1504,0.44,25.0),&d);
         sim.on_trade(1505,trade(1505,0.44,25.0),&d);
         assert_eq!(sim.buys,1);assert_eq!(sim.account.yes,125.0);
+        assert_eq!(sim.activity.submitted,[1,1]);assert_eq!(sim.activity.activated,[1,1]);
+        assert_eq!(sim.activity.eligible_prints[0],3);assert_eq!(sim.activity.at_quote[0],1);
+        assert_eq!(sim.activity.strict_through[0],2);assert_eq!(sim.activity.too_small[0],1);
         assert!((sim.maker_cost-25.0*0.45*cfg.maker_fee).abs()<1e-9);
     }
     #[test]

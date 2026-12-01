@@ -27,7 +27,7 @@ cp Cargo.lock "$tape/Cargo.lock"
 python3 ../study.py "$tape" ./target/release/replay "$tape/results"
 ```
 
-For the original experiment, download and unpack the official tape artifact into a directory, copy its `Cargo.lock` into the crate, run `cargo build --release --locked --bins`, then run the audit and study commands against that directory. The same capture is used for all strategies and stresses. [Original ten-minute tape](https://github.com/TR4-io/hyperliquidamm/actions/runs/46726098084)
+For the original experiment, unpack the preserved [development tape](data/btc-daily-54188-20261201.zip) into a directory, copy its `Cargo.lock` into the crate, run `cargo build --release --locked --bins`, then run the audit and study commands against that directory. The repository packet retains the exchange fields and receive times used by the simulator and omits trade participant identifiers. A byte-for-byte comparison of all five evaluation JSON files verified that this produces the same replay as the raw capture. The same capture is used for all strategies and stresses. [Original ten-minute tape](https://github.com/TR4-io/hyperliquidamm/actions/runs/46726098084)
 
 ## Interpretation
 

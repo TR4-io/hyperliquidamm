@@ -3,72 +3,39 @@ on:
   push:
     branches: [outcome-market-research]
     paths:
-      - 'research/outcomes/rust/src/strategy.rs'
-      - 'research/outcomes/rust/src/bin/replay.rs'
-      - 'research/outcomes/rust/src/bin/audit_capture.rs'
+      - 'research/outcomes/rust/**'
       - 'research/outcomes/study.py'
+      - 'research/outcomes/data/*.zip'
       - '.github/workflows/outcome-replay.yml'
 permissions:
   contents: read
-  actions: read
 jobs:
   replay:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      CAPTURE_RUN: "46726098084"
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check Rust regression fixtures
-        working-directory: research/outcomes/rust
-        run: cargo test --release
-      - name: Wait for the original official tape
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify preserved development packet
         run: |
-          for _ in $(seq 1 80); do
-            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CAPTURE_RUN" --jq '.conclusion // "waiting"')
-            if [[ "$result" == success ]]; then exit 0; fi
-            if [[ "$result" != waiting ]]; then exit 1; fi
-            sleep 10
-          done
-          exit 1
-      - uses: actions/download-artifact@v4
-        with:
-          name: official-outcome-tape
-          path: ${{ runner.temp }}/tape
-          run-id: 46726098084
-          github-token: ${{ github.token }}
-      - name: Build and test with original dependency lock
+          cd research/outcomes/data
+          sha256sum --strict --check SHA256SUMS
+          unzip -q btc-daily-54188-20261201.zip -d "$RUNNER_TEMP/tape"
+          cd "$RUNNER_TEMP/tape"
+          sha256sum --strict --check SHA256SUMS
+      - name: Build locked Rust sources and test paper simulator
         working-directory: research/outcomes/rust
         run: |
           cp "$RUNNER_TEMP/tape/Cargo.lock" Cargo.lock
           cargo test --locked --release
           cargo build --locked --release --bins
-      - name: Replay fixed scenarios
+      - name: Audit source data and replay predeclared scenarios
         run: |
           mkdir -p "$RUNNER_TEMP/evaluation"
           research/outcomes/rust/target/release/audit_capture "$RUNNER_TEMP/tape" | tee "$RUNNER_TEMP/evaluation/audit.json"
           python3 research/outcomes/study.py "$RUNNER_TEMP/tape" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/evaluation"
-      - name: Verify portable packet reproduces all five results
-        run: |
-          python3 research/outcomes/pack_tape.py "$RUNNER_TEMP/tape" "$RUNNER_TEMP/evaluation/paper-tape.zip"
-          unzip -q "$RUNNER_TEMP/evaluation/paper-tape.zip" -d "$RUNNER_TEMP/portable"
-          python3 research/outcomes/study.py "$RUNNER_TEMP/portable" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/recheck" > /dev/null
-          for name in primary delay_1s larger_trade_required cost_stress combined_stress study; do
-            cmp "$RUNNER_TEMP/evaluation/$name.json" "$RUNNER_TEMP/recheck/$name.json"
-          done
-          python3 - "$RUNNER_TEMP/evaluation/paper-tape.zip" <<'PY'
-          import base64,hashlib,pathlib,sys
-          b=pathlib.Path(sys.argv[1]).read_bytes()
-          print("PACKET_DIGEST",len(b),hashlib.sha256(b).hexdigest())
-          if len(b)<=2_000_000:
-              s=base64.b64encode(b).decode()
-              for i in range(0,len(s),4000):
-                  print("PUBLIC_PACKET",i,s[i:i+4000])
-          PY
+          jq -c . "$RUNNER_TEMP/evaluation/primary.json" | sed 's/^/PRIMARY /'
       - uses: actions/upload-artifact@v4
         with:
           name: evaluation

@@ -1,0 +1,37 @@
+name: Capture official outcome tape
+on:
+  push:
+    branches: [outcome-market-research]
+    paths:
+      - 'research/outcomes/rust/src/bin/capture.rs'
+      - '.github/workflows/outcome-capture.yml'
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: research/outcomes/rust
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --release --bin capture
+      - name: Record ten minutes of mainnet public market data
+        run: ./target/release/capture btc-daily 600 "$RUNNER_TEMP/tape"
+      - name: Hash observed inputs and build lock
+        if: always()
+        run: |
+          if test -d "$RUNNER_TEMP/tape"; then
+            cp Cargo.lock "$RUNNER_TEMP/tape/Cargo.lock"
+            cd "$RUNNER_TEMP/tape"
+            sha256sum *.json *.jsonl Cargo.lock > SHA256SUMS
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: official-outcome-tape
+          path: ${{ runner.temp }}/tape
+          retention-days: 30

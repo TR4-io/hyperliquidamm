@@ -24,6 +24,60 @@ fn median(xs: &mut [i64]) -> Option<f64> {
     Some((xs[mid] as f64 + xs[(xs.len() - 1) / 2] as f64) / 2.0)
 }
 
+fn verify_sports(dir:&Path, manifest:&Value, meta:&Value, session_end:i64)->Result<Value>{
+    let contract=&manifest["selectedOutcome"];
+    let spec=&manifest["sports"];
+    if contract["name"]!="template:sportsContestWinner" || contract["quoteToken"]!="USDC" || contract["venue"]!="out"{
+        return Err("Unexpected sports market".into());
+    }
+    let templates:Value=serde_json::from_reader(File::open(dir.join("outcomeTemplates.json"))?)?;
+    let matching:Vec<_>=templates.as_array().ok_or("Expected official templates")?.iter()
+        .filter(|v|v["id"]=="sportsContestWinner").collect();
+    if matching.len()!=1 || matching[0]!=&spec["selectedTemplate"] {return Err("Official sports template mismatch".into());}
+    let role_names=matching[0].pointer("/role/standaloneOutcome/sideNames").and_then(Value::as_array).ok_or("Missing standalone sports side rule")?;
+    let sides=contract["sideSpecs"].as_array().ok_or("Missing raw labels")?;
+    if role_names.len()!=2 || sides.len()!=2 {return Err("Sports sides not binary".into());}
+    let mut fields=BTreeMap::new();
+    for kv in contract["description"].as_str().ok_or("Missing game description")?.split('|'){
+        let(k,v)=kv.split_once(':').ok_or("Malformed game metadata")?;if v.trim().is_empty()||fields.insert(k,v).is_some(){return Err("Ambiguous game metadata".into());}
+    }
+    let field=|k| fields.get(k).copied().ok_or("Missing game field");
+    let ts=|raw:&str|->Result<i64>{Ok(chrono::NaiveDateTime::parse_from_str(raw,"%Y%m%d-%H%M")?.and_utc().timestamp_millis())};
+    let start=ts(field("scheduledStart")?)?;let resolution=ts(field("resolutionDeadline")?)?;
+    if spec["quoteCutoffMs"]!=start || spec["scheduledStartMs"]!=start || spec["resolutionDeadlineMs"]!=resolution || resolution<=start || session_end>=start{
+        return Err("Sports schedule or cutoff mismatch".into());
+    }
+    for (k,v) in [("competition","NBA"),("sport","Basketball"),("stage","Regular Season"),("contestType","Match"),("countedPlay","the full game including overtime")]{
+        if field(k)?!=v{return Err("Wrong NBA contract class".into());}
+    }
+    if !matches!(field("officialSource")?,"nba.com"|"www.nba.com"){return Err("Unexpected official resolver".into());}
+    let teams=[field("participantA")?,field("participantB")?];let shorts=[field("shortNameA")?,field("shortNameB")?];
+    if teams[0]==teams[1]||shorts[0]==shorts[1]{return Err("Ambiguous teams".into());}
+    let map=|s:&str|->Result<usize>{
+        let v=s.strip_prefix("template:").unwrap_or(s);
+        match(v=="{participantA}"||v=="{shortNameA}"||v==teams[0]||v==shorts[0],v=="{participantB}"||v=="{shortNameB}"||v==teams[1]||v==shorts[1]){
+            (true,false)=>Ok(0),(false,true)=>Ok(1),_=>Err("Unverified team label".into())
+        }
+    };
+    let mut assignments=[0usize,0usize];
+    for i in 0..2{
+        let r=map(role_names[i].as_str().ok_or("Invalid template role name")?)?;
+        let raw=map(sides[i]["name"].as_str().ok_or("Invalid official token name")?)?;
+        if raw!=r || spec[format!("side{i}Participant")]!=teams[raw] || spec[format!("side{i}Label")]!=shorts[raw] {return Err("Raw and derived sports teams disagree".into());}
+        assignments[i]=raw;
+    }
+    if assignments[0]==assignments[1]{return Err("Duplicated sports team".into());}
+    let id=manifest["outcomeId"].as_u64().ok_or("Missing outcome ID")?;
+    for q in meta["questions"].as_array().ok_or("Missing questions")? {
+        if q["fallbackOutcome"].as_u64().ok_or("Invalid fallback outcome")?==id ||
+           q["namedOutcomes"].as_array().ok_or("Missing question outcomes")?.iter().any(|v|v.as_u64()==Some(id)) {
+            return Err("Outcome belongs to a question".into());
+        }
+    }
+    Ok(json!({"verifiedIndependentSportsRole":true,"side0":teams[assignments[0]],"side1":teams[assignments[1]],
+        "scheduledStartMs":start,"resolutionDeadlineMs":resolution,"sessionEndBeforeStartMs":start-session_end}))
+}
+
 fn audit(dir: &Path) -> Result<Value> {
     let manifest: Value = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     let metadata: Value = serde_json::from_reader(File::open(dir.join("outcomeMeta.json"))?)?;
@@ -121,7 +175,8 @@ fn audit(dir: &Path) -> Result<Value> {
     }
     let inside = trades.iter().filter(|((t,_),(_,r))| first <= *t && *t <= last && *r >= got).count();
     let buys = trades.values().filter(|((_,_,buy),_)|*buy).count();
-    Ok(json!({"instrument":coin,"selectedOutcome":selected,"captureStartMs":start,"captureEndMs":end,
+    let sports = if manifest.get("sports").is_some() {verify_sports(dir,&manifest,&metadata,end)?}else{Value::Null};
+    Ok(json!({"sportsValidation":sports,"instrument":coin,"selectedOutcome":selected,"captureStartMs":start,"captureEndMs":end,
         "firstBookMs":first,"lastBookMs":last,"books":ages.len(),"tradePackets":trade_packets,"rawTrades":raw_trades,
         "uniqueTrades":trades.len(),"duplicateTrades":raw_trades-trades.len() as u64,"uniqueAggressorBuysAllTimes":buys,
         "uniqueAggressorSellsAllTimes":trades.len()-buys,"uniqueTradesWithinBookSpanAndAfterFirstBookReceipt":inside,

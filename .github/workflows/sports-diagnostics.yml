@@ -1,0 +1,56 @@
+name: NBA statistical and execution diagnostics
+on:
+  push:
+    branches: [sports-outcome-research]
+    paths: ['.github/workflows/sports-diagnostics.yml','research/outcomes/rust/src/bin/sports_stats.rs','research/outcomes/sports/opportunities.py']
+permissions: {contents: read, actions: read}
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Test predictive and audit code
+        working-directory: research/outcomes/rust
+        run: |
+          unzip -p ../data/btc-daily-54188-20261201.zip Cargo.lock > Cargo.lock
+          cargo test --release --locked --bin sports_stats
+          cargo build --release --locked --bin sports_stats --bin audit_capture
+      - name: Wait for sealed capture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(seq 1 60); do
+            s=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46729706942" --jq '.conclusion // "waiting"')
+            if [[ "$s" == success ]]; then exit 0; fi
+            if [[ "$s" != waiting ]]; then exit 1; fi
+            sleep 5
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: nba-public-tapes
+          path: ${{ runner.temp }}/tapes
+          run-id: 46729706942
+          github-token: ${{ github.token }}
+      - name: Evaluate models by game
+        run: |
+          b=research/outcomes/rust/target/release
+          mkdir -p "$RUNNER_TEMP/reports"
+          for id in 52516 52569 52585; do
+            d="$RUNNER_TEMP/tapes/$id"
+            (cd "$d" && sha256sum -c SHA256SUMS)
+            "$b/audit_capture" "$d" > "$RUNNER_TEMP/reports/audit-$id.json"
+            start=$(jq -r .coverage.captureStartMs "$d/manifest.json")
+            secs=$(jq -r .requestedSeconds "$d/manifest.json")
+            "$b/sports_stats" "$d/events.jsonl" "#${id}0" "$start" "$((start+secs*1000))" > "$RUNNER_TEMP/reports/stats-$id.json"
+            python3 research/outcomes/sports/opportunities.py "$d" > "$RUNNER_TEMP/reports/opportunities-$id.json"
+            for k in audit stats opportunities; do echo "GAME_$k $id $(jq -c . "$RUNNER_TEMP/reports/$k-$id.json")"; done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nba-statistics
+          path: ${{ runner.temp }}/reports
+          retention-days: 30

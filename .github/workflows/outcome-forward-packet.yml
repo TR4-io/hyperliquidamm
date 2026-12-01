@@ -1,0 +1,56 @@
+name: Verify frozen forward packet
+on:
+  push:
+    branches: [outcome-market-research]
+    paths: ['.github/workflows/outcome-forward-packet.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preserve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Wait for the predeclared forward run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 165); do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46727849326" --jq '.conclusion // "waiting"')
+            if [[ "$status" == success ]]; then exit 0; fi
+            if [[ "$status" != waiting ]]; then exit 1; fi
+            sleep 10
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-forward-paper
+          path: ${{ runner.temp }}/paper
+          run-id: 46727849326
+          github-token: ${{ github.token }}
+      - name: Verify identical outcomes from reduced forward data
+        run: |
+          set -euo pipefail
+          packet=$(find "$RUNNER_TEMP/paper" -name paper-tape.zip -print -quit)
+          test -n "$packet"
+          unzip -q "$packet" -d "$RUNNER_TEMP/portable"
+          cp "$RUNNER_TEMP/portable/Cargo.lock" research/outcomes/rust/Cargo.lock
+          cargo build --manifest-path research/outcomes/rust/Cargo.toml --release --locked --bins
+          python3 research/outcomes/study.py "$RUNNER_TEMP/portable" research/outcomes/rust/target/release/replay "$RUNNER_TEMP/check" >/dev/null
+          for name in primary delay_1s larger_trade_required cost_stress combined_stress study; do
+            cmp "$(dirname "$packet")/$name.json" "$RUNNER_TEMP/check/$name.json"
+          done
+          jq -c . "$RUNNER_TEMP/check/primary.json" | sed 's/^/PRIMARY /'
+          python3 - "$packet" "$RUNNER_TEMP/portable/Cargo.lock" <<'PY'
+          import base64,hashlib,pathlib,sys
+          for tag,name in zip(("PACKET","CARGOLOCK"),sys.argv[1:]):
+              b=pathlib.Path(name).read_bytes()
+              print(tag+"_DIGEST",len(b),hashlib.sha256(b).hexdigest())
+              if len(b)<=2_000_000:
+                  s=base64.b64encode(b).decode()
+                  for i in range(0,len(s),4000):
+                      print("PUBLIC_"+tag,i,s[i:i+4000])
+          PY
